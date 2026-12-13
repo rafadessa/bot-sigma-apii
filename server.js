@@ -8,9 +8,50 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { addPlaylistToClouddy, registerIncomingClouddyEmail } = require('./clouddy');
+const {
+  DEFAULT_SIGMA_BASE_URL,
+  SigmaApiError,
+  createSigmaClient,
+  extractHostFromUrl,
+  pickTrialPackage,
+  pickPaidPackage,
+  verifySigmaWebhook,
+} = require('./sigma');
 
 const app = express();
 app.use(cors());
+
+// Webhook de entrada do Sigma (DEVE vir antes de express.json para validar HMAC no body bruto)
+// Obs: configure a URL deste webhook manualmente no painel Sigma; /me/webhooks* exige sessão do painel.
+const processedSigmaEvents = new Set();
+app.post('/api/webhooks/sigma', express.raw({ type: 'application/json', limit: '2mb' }), (req, res) => {
+  const sigHeader = req.header('x-sigma-signature') || '';
+  const secret = (process.env.SIGMA_WEBHOOK_SECRET || '').trim();
+  if (!secret || !verifySigmaWebhook(req.body, sigHeader, secret)) {
+    return res.status(401).json({ error: 'Assinatura X-Sigma-Signature inválida ou ausente.' });
+  }
+
+  let envelope = null;
+  try {
+    envelope = JSON.parse(req.body.toString('utf8'));
+  } catch {
+    return res.status(400).json({ error: 'JSON inválido.' });
+  }
+
+  const eventId = String(envelope?.id || '');
+  const eventName = String(envelope?.event || req.header('x-sigma-event') || '');
+  if (eventId && processedSigmaEvents.has(eventId)) {
+    return res.status(200).json({ received: true, duplicate: true });
+  }
+  if (eventId) {
+    processedSigmaEvents.add(eventId);
+    setTimeout(() => processedSigmaEvents.delete(eventId), 24 * 60 * 60 * 1000);
+  }
+
+  console.log(`📩 [SIGMA WEBHOOK] event=${eventName} | id=${eventId || '-'}`);
+  res.status(200).json({ received: true });
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -31,7 +72,7 @@ if (!fs.existsSync(VIDEOS_DIR)) {
 }
 app.use('/videos', express.static(VIDEOS_DIR));
 
-// Pasta de áudios de remarketing (.mp3 / .ogg / .webm / .m4a) hospedados no VPS
+// Pasta de áudios de remarketing e explicativos (.mp3 / .ogg / .webm / .m4a) hospedados no VPS
 const AUDIOS_DIR = path.join(__dirname, 'audios');
 if (!fs.existsSync(AUDIOS_DIR)) {
   fs.mkdirSync(AUDIOS_DIR, { recursive: true });
@@ -41,7 +82,7 @@ app.use('/audios', express.static(AUDIOS_DIR));
 app.get('/', (req, res) =>
   res.json({
     status: 'ok',
-    app: 'API do José v5.52 (Trava TCL Sistema + Blindagem Watch Hub vs Downloader + Trava Clouddy)',
+    app: 'API do Sérgio v1.1 (Multi-Revendas Isolado: Sigma API v1 + Login/Suporte Notifique)',
   })
 );
 
@@ -62,40 +103,121 @@ const pool = new Pool({
   connectionTimeoutMillis: 5000,
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'jose_super_secret_key';
+const JWT_SECRET = process.env.JWT_SECRET || 'sergio_sigma_super_secret_key';
 const EVOLUTION_URL = (process.env.EVOLUTION_API_URL || '').replace(/\/$/, '');
 const EVOLUTION_KEY = process.env.EVOLUTION_API_KEY;
 const MP_ACCESS_TOKEN = process.env.MERCADO_PAGO_ACCESS_TOKEN;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
-const BASE_URL = (process.env.BASE_URL || 'https://bot-streaming-jose-api.celuyv.easypanel.host').replace(/\/$/, '');
+const BASE_URL = (process.env.BASE_URL || 'https://bot-sergio-sigma-api.easypanel.host').replace(/\/$/, '');
+const DEFAULT_BOT_NAME = (process.env.DEFAULT_BOT_NAME || 'Sérgio').trim() || 'Sérgio';
+const SIGMA_API_BASE_URL = (process.env.SIGMA_API_BASE_URL || DEFAULT_SIGMA_BASE_URL).replace(/\/$/, '');
 
-const DEFAULT_HD_PLAYER_HOSTS = [
-  'http://cp04.org',
-  'http://1l03.org',
-  'http://kx85.org',
-  'http://te10.org',
-  'http://yt41.org',
-];
+function getSigmaTokenForReseller(reseller) {
+  // Isolamento multi-revendas: cada revendedor usa SOMENTE o próprio token Sigma salvo no banco.
+  // process.env.SIGMA_API_TOKEN fica reservado apenas para o monitor de saúde do painel.
+  return String(reseller?.natv_api_key || '').trim();
+}
+
+function getSigmaClientForReseller(reseller) {
+  return createSigmaClient({
+    token: getSigmaTokenForReseller(reseller),
+    baseUrl: SIGMA_API_BASE_URL,
+  });
+}
+
+// Cache de servidores, pacotes e DNS do Sigma por revendedor (5 min, respeitando cota de 120 req/min)
+const sigmaCatalogCache = new Map();
+
+async function getSigmaContext(reseller, forceRefresh = false) {
+  const token = getSigmaTokenForReseller(reseller);
+  if (!token) throw new SigmaApiError('Token da API Sigma não configurado.', { status: 401 });
+
+  const cacheKey = `${reseller?.id || 'env'}:${token.slice(-8)}`;
+  const cached = sigmaCatalogCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+    return cached.data;
+  }
+
+  const sigma = getSigmaClientForReseller(reseller);
+  const [servers, packages, ownDnsRes] = await Promise.all([
+    sigma.listServers().catch(() => []),
+    sigma.listPackages().catch(() => []),
+    sigma.getOwnDns().catch(() => ({ data: [] })),
+  ]);
+
+  const dnsEntries = Array.isArray(ownDnsRes?.data) ? ownDnsRes.data : [];
+  const dnsByServer = {};
+  for (const row of dnsEntries) {
+    const host = extractHostFromUrl(row?.dns || row?.inherited_dns || '');
+    if (row?.server_id && host) dnsByServer[String(row.server_id)] = host;
+  }
+
+  const activeServers = servers.filter((s) => String(s.status || 'ACTIVE').toUpperCase() === 'ACTIVE');
+  const defaultServerId =
+    String(reseller?.sigma_server_id || process.env.SIGMA_DEFAULT_SERVER_ID || '').trim() ||
+    activeServers[0]?.id ||
+    servers[0]?.id ||
+    packages.find((p) => String(p.is_trial || '').toUpperCase() === 'YES')?.server_id ||
+    packages[0]?.server_id ||
+    '';
+
+  const trialPackage = pickTrialPackage(
+    packages,
+    defaultServerId,
+    reseller?.sigma_trial_package_id || process.env.SIGMA_TRIAL_PACKAGE_ID || null
+  );
+
+  const defaultDns =
+    dnsByServer[String(defaultServerId)] ||
+    Object.values(dnsByServer)[0] ||
+    extractHostFromUrl(reseller?.hd_player_host || process.env.XTREAM_HOST || '');
+
+  const data = {
+    servers,
+    packages,
+    dnsEntries,
+    dnsByServer,
+    defaultServerId: defaultServerId || trialPackage?.server_id || '',
+    trialPackage,
+    defaultDns,
+  };
+  sigmaCatalogCache.set(cacheKey, { ts: Date.now(), data });
+  return data;
+}
+
+function getResellerPaidPackageMap(reseller) {
+  const saved = reseller?.sigma_paid_packages && typeof reseller.sigma_paid_packages === 'object'
+    ? reseller.sigma_paid_packages
+    : {};
+  return {
+    1: saved[1] || saved['1'] || process.env.SIGMA_PACKAGE_1M || '',
+    3: saved[3] || saved['3'] || process.env.SIGMA_PACKAGE_3M || '',
+    6: saved[6] || saved['6'] || process.env.SIGMA_PACKAGE_6M || '',
+    12: saved[12] || saved['12'] || process.env.SIGMA_PACKAGE_12M || '',
+  };
+}
 
 function getResellerHdPlayerHost(reseller) {
-  const custom = String(reseller?.hd_player_host || '').trim();
+  const custom = String(reseller?.hd_player_host || process.env.XTREAM_HOST || '').trim();
   if (custom) {
     return /^https?:\/\//i.test(custom) ? custom : `http://${custom}`;
   }
-  const seed = String(reseller?.id || '')
-    .split('')
-    .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  return DEFAULT_HD_PLAYER_HOSTS[seed % DEFAULT_HD_PLAYER_HOSTS.length];
+  return '';
 }
 
-const VIP_NATV_KEYS = (process.env.VIP_NATV_KEYS || '')
+const VIP_NATV_KEYS = (process.env.VIP_SIGMA_KEYS || process.env.VIP_NATV_KEYS || '')
   .split(',')
   .map((k) => k.trim())
   .filter(Boolean);
 
 function isVipReseller(reseller) {
-  return Boolean(reseller?.natv_api_key && VIP_NATV_KEYS.includes(reseller.natv_api_key.trim()));
+  const sigmaTk = String(reseller?.natv_api_key || '').trim();
+  const gestorTk = String(reseller?.gestor_token || '').trim();
+  return Boolean(
+    (sigmaTk && VIP_NATV_KEYS.includes(sigmaTk)) ||
+    (gestorTk && VIP_NATV_KEYS.includes(gestorTk))
+  );
 }
 
 // ==========================================
@@ -259,24 +381,23 @@ function getResellerFollowupSettings(reseller) {
 
 const DEFAULT_APPS_CONFIG = {
   samsung: [
-    { name: 'HD PLAYER', logo: `${BASE_URL}/logos/hd-player.png`, instructions: '' },
-    { name: 'MAXPLAYER', logo: `${BASE_URL}/logos/maxplayer.png`, instructions: '' },
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Se não aparecer na loja da TV, instalar via Media Station X com o link msx-view.com' },
     { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: '' },
+    { name: 'IPTV SMARTERS', logo: `${BASE_URL}/logos/iptv-smarters.png`, instructions: '' },
   ],
   roku: [
-    { name: 'PLAYER MASTER', logo: `${BASE_URL}/logos/player-master.png`, instructions: '' },
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: '' },
     { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: '' },
-    { name: 'HD PLAYER', logo: `${BASE_URL}/logos/hd-player.png`, instructions: '' },
   ],
   lg: [
-    { name: 'HD PLAYER', logo: `${BASE_URL}/logos/hd-player.png`, instructions: '' },
-    { name: 'MAXPLAYER', logo: `${BASE_URL}/logos/maxplayer.png`, instructions: '' },
-    { name: 'TOPTV', logo: `${BASE_URL}/logos/toptv.png`, instructions: '' },
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Se não aparecer na loja da TV, instalar via Media Station X com o link msx-view.com' },
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: '' },
+    { name: 'IPTV SMARTERS', logo: `${BASE_URL}/logos/iptv-smarters.png`, instructions: '' },
   ],
   android: [
-    { name: 'LOBO PLAYER', logo: `${BASE_URL}/logos/lobo-player.png`, instructions: '' },
-    { name: 'HD PLAYER', logo: `${BASE_URL}/logos/hd-player.png`, instructions: '' },
-    { name: 'TXS PRO PLAYER', logo: '', instructions: 'Via app Downloader usando o código 670156' },
+    { name: 'SLIM SMART', logo: `${BASE_URL}/logos/slim-smart.png`, instructions: 'Via app Downloader usando o código 8659974 (PREFERÊNCIA)' },
+    { name: 'SLIM IBO', logo: `${BASE_URL}/logos/slim-ibo.png`, instructions: 'Via app Downloader usando o código 3718531' },
+    { name: 'SLIM XC LIGHT', logo: `${BASE_URL}/logos/slim-xc-light.png`, instructions: 'Via app Downloader usando o código 5897858' },
   ],
 };
 
@@ -353,11 +474,14 @@ app.post('/api/auth/login', async (req, res) => {
         wallet_balance: user.wallet_balance,
         natv_credits: user.natv_credits,
         has_natv_key: Boolean(user.natv_api_key),
+        has_sigma_token: Boolean(user.natv_api_key),
+        has_notifique_token: isNotifiqueReseller(user),
+        gestor_provider: user.gestor_provider || 'native',
         watch_hub_code: user.watch_hub_code || '',
         has_maxplayer_token: Boolean(user.maxplayer_token),
         has_mp_token: Boolean(user.mp_access_token),
         support_whatsapp: user.support_whatsapp || '',
-        bot_name: user.bot_name || 'José',
+        bot_name: user.bot_name || DEFAULT_BOT_NAME,
         is_vip: isVipReseller(user),
         trial: getTrialStatus(user),
       },
@@ -367,48 +491,38 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.post('/api/auth/natv-login', async (req, res) => {
-  const { natv_api_key } = req.body;
-  if (!natv_api_key) {
-    return res.status(400).json({ error: 'Informe sua Chave de API NATV' });
+async function handleSigmaTokenLogin(req, res) {
+  const rawKey = String(req.body?.sigma_api_token || req.body?.natv_api_key || '').trim();
+  if (!rawKey) {
+    return res.status(400).json({ error: 'Informe seu Token da API de Revenda do Sigma' });
   }
 
   try {
-    const cleanKey = natv_api_key.trim();
-    const response = await fetch('https://revenda.pixbot.link/reseller/me', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${cleanKey}`,
-        'Content-Type': 'application/json',
-      },
-    });
+    const sigma = createSigmaClient({ token: rawKey, baseUrl: SIGMA_API_BASE_URL });
+    const meRes = await sigma.getMe();
+    const me = meRes.data || {};
 
-    if (!response.ok) {
-      return res.status(401).json({ error: 'Chave de API NATV inválida' });
-    }
+    const credits = Number(me.creditsBalance ?? 0);
+    const resellerName = me.username || `revenda_${me.id || Date.now()}`;
+    const fakeEmail = `${resellerName.toLowerCase().replace(/[^a-z0-9]/g, '')}@sigma.sergio`;
 
-    const natvData = await response.json();
-    const credits = Number(natvData.credits ?? 0);
-    const natvName = natvData.username || natvData.name || `revenda_${natvData.id || Date.now()}`;
-    const fakeEmail = `${natvName.toLowerCase().replace(/[^a-z0-9]/g, '')}@natv.jose`;
-
-    let result = await pool.query('SELECT * FROM resellers WHERE natv_api_key = $1', [cleanKey]);
+    let result = await pool.query('SELECT * FROM resellers WHERE natv_api_key = $1', [rawKey]);
     let user = result.rows[0];
 
     if (!user) {
-      const dummyHash = await bcrypt.hash(cleanKey, 10);
+      const dummyHash = await bcrypt.hash(rawKey, 10);
       const insert = await pool.query(
-        `INSERT INTO resellers (name, email, password_hash, natv_api_key, natv_credits)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO resellers (name, email, password_hash, natv_api_key, natv_credits, bot_name)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (email) DO UPDATE SET natv_api_key = $4, natv_credits = $5
          RETURNING *`,
-        [natvName, fakeEmail, dummyHash, cleanKey, credits]
+        [resellerName, fakeEmail, dummyHash, rawKey, credits, DEFAULT_BOT_NAME]
       );
       user = insert.rows[0];
     } else {
       const update = await pool.query(
         'UPDATE resellers SET natv_credits = $1, name = $2 WHERE id = $3 RETURNING *',
-        [credits, natvName, user.id]
+        [credits, resellerName, user.id]
       );
       user = update.rows[0];
     }
@@ -423,46 +537,219 @@ app.post('/api/auth/natv-login', async (req, res) => {
         email: user.email,
         wallet_balance: user.wallet_balance,
         natv_credits: user.natv_credits,
+        sigma_credits: user.natv_credits,
         has_natv_key: true,
+        has_sigma_token: true,
+        has_notifique_token: isNotifiqueReseller(user),
+        gestor_provider: user.gestor_provider || 'native',
         watch_hub_code: user.watch_hub_code || '',
         has_maxplayer_token: Boolean(user.maxplayer_token),
         has_mp_token: Boolean(user.mp_access_token),
         support_whatsapp: user.support_whatsapp || '',
-        bot_name: user.bot_name || 'José',
+        bot_name: user.bot_name || DEFAULT_BOT_NAME,
         is_vip: isVipReseller(user),
         trial: getTrialStatus(user),
       },
     });
   } catch (err) {
-    console.error('Erro detalhado no natv-login:', err);
+    if (err instanceof SigmaApiError) {
+      const status = [401, 402, 403, 429].includes(err.status) ? err.status : 401;
+      return res.status(status).json({ error: err.message, code: err.code || undefined });
+    }
+    console.error('Erro detalhado no sigma-login:', err);
     res.status(500).json({ error: `Erro interno: ${err.message}` });
+  }
+}
+
+app.post('/api/auth/natv-login', handleSigmaTokenLogin);
+app.post('/api/auth/sigma-login', handleSigmaTokenLogin);
+
+// Login 1-clique com Chave de API do Gestor Notifique (para revendas sem Reseller API do Sigma)
+app.post('/api/auth/notifique-login', async (req, res) => {
+  const rawToken = String(
+    req.body?.notifique_token ||
+      req.body?.gestor_token ||
+      req.body?.api_key ||
+      req.body?.token ||
+      ''
+  )
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+
+  if (!rawToken) {
+    return res.status(400).json({ error: 'Informe sua Chave de API do Notifique.' });
+  }
+
+  try {
+    const checkRes = await fetch(`${NOTIFIQUE_API_BASE}/servidores`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${rawToken}` },
+    });
+
+    if (!checkRes.ok) {
+      return res.status(401).json({
+        error: 'Chave da API Notifique inválida ou revogada. Confira sua chave no painel Notifique.',
+      });
+    }
+
+    const data = await checkRes.json().catch(() => ({}));
+    const servidores = Array.isArray(data?.servidores) ? data.servidores : [];
+    const requestedServerId = String(req.body?.server_id || '').replace(/\D/g, '');
+    const serverId = requestedServerId || (servidores[0]?.id ? String(servidores[0].id) : '');
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex').slice(0, 12);
+    const customName = String(req.body?.name || '').trim();
+    const defaultName =
+      customName ||
+      String(servidores[0]?.nome || servidores[0]?.name || '').trim() ||
+      `Revenda Notifique ${tokenHash.slice(0, 6)}`;
+    const fakeEmail = `notifique_${tokenHash}@notifique.sergio`;
+
+    let result = await pool.query(
+      `SELECT * FROM resellers WHERE gestor_provider = 'notifique' AND gestor_token = $1 LIMIT 1`,
+      [rawToken]
+    );
+    let user = result.rows[0];
+
+    if (!user) {
+      const dummyHash = await bcrypt.hash(rawToken, 10);
+      const insert = await pool.query(
+        `INSERT INTO resellers
+           (name, email, password_hash, gestor_provider, gestor_token, gestor_webhook_url, bot_name)
+         VALUES ($1, $2, $3, 'notifique', $4, $5, $6)
+         ON CONFLICT (email) DO UPDATE SET
+           gestor_provider = 'notifique',
+           gestor_token = $4,
+           gestor_webhook_url = COALESCE(NULLIF($5, ''), resellers.gestor_webhook_url)
+         RETURNING *`,
+        [defaultName, fakeEmail, dummyHash, rawToken, serverId || null, DEFAULT_BOT_NAME]
+      );
+      user = insert.rows[0];
+    } else {
+      const update = await pool.query(
+        `UPDATE resellers
+         SET gestor_webhook_url = COALESCE(NULLIF($1, ''), gestor_webhook_url),
+             name = COALESCE(NULLIF($2, ''), name)
+         WHERE id = $3
+         RETURNING *`,
+        [serverId || null, customName || null, user.id]
+      );
+      user = update.rows[0];
+    }
+
+    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      token,
+      servidores,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        wallet_balance: user.wallet_balance,
+        natv_credits: user.natv_credits || 0,
+        sigma_credits: user.natv_credits || 0,
+        has_natv_key: Boolean(user.natv_api_key),
+        has_sigma_token: Boolean(user.natv_api_key),
+        has_notifique_token: true,
+        gestor_provider: 'notifique',
+        auth_provider: 'notifique',
+        notifique_server_id: user.gestor_webhook_url || serverId || '',
+        watch_hub_code: user.watch_hub_code || '',
+        has_maxplayer_token: Boolean(user.maxplayer_token),
+        has_mp_token: Boolean(user.mp_access_token),
+        support_whatsapp: user.support_whatsapp || '',
+        bot_name: user.bot_name || DEFAULT_BOT_NAME,
+        is_vip: isVipReseller(user),
+        trial: getTrialStatus(user),
+      },
+    });
+  } catch (err) {
+    console.error('❌ [NOTIFIQUE LOGIN]:', err.message);
+    res.status(500).json({ error: 'Erro interno ao conectar na API Notifique.' });
   }
 });
 
 // ==========================================
-// 2. INTEGRAÇÕES E PERSONALIZAÇÕES DO REVENDEDOR
+// 2. INTEGRAÇÕES E PERSONALIZAÇÕES DO REVENDEDOR (SIGMA API v1)
 // ==========================================
-app.post('/api/natv/validate', auth, async (req, res) => {
-  const { natv_api_key } = req.body;
-  try {
-    const response = await fetch('https://revenda.pixbot.link/reseller/me', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${natv_api_key}`,
-        'Content-Type': 'application/json',
-      },
-    });
-    if (!response.ok) return res.status(400).json({ error: 'Chave de API NATV inválida' });
+async function handleSigmaValidate(req, res) {
+  const rawKey = String(req.body?.sigma_api_token || req.body?.natv_api_key || '').trim();
+  if (!rawKey) return res.status(400).json({ error: 'Informe o Token da API Sigma' });
 
-    const natvData = await response.json();
-    const credits = Number(natvData.credits ?? 0);
+  try {
+    const sigma = createSigmaClient({ token: rawKey, baseUrl: SIGMA_API_BASE_URL });
+    const meRes = await sigma.getMe();
+    const me = meRes.data || {};
+    const credits = Number(me.creditsBalance ?? 0);
+
     await pool.query(
       'UPDATE resellers SET natv_api_key = $1, natv_credits = $2 WHERE id = $3',
-      [natv_api_key, credits, req.user.id]
+      [rawKey, credits, req.user.id]
     );
-    res.json({ success: true, credits, natvData });
-  } catch {
-    res.status(500).json({ error: 'Erro ao conectar na API NATV' });
+    sigmaCatalogCache.clear();
+    res.json({ success: true, credits, sigmaData: me, natvData: me });
+  } catch (err) {
+    if (err instanceof SigmaApiError) {
+      return res.status(err.status === 429 ? 429 : 400).json({ error: err.message, code: err.code || undefined });
+    }
+    res.status(500).json({ error: 'Erro ao conectar na API Sigma' });
+  }
+}
+
+app.post('/api/natv/validate', auth, handleSigmaValidate);
+app.post('/api/sigma/validate', auth, handleSigmaValidate);
+
+// Catálogo de servidores, pacotes e DNS do revendedor no Sigma
+app.get('/api/sigma/catalog', auth, async (req, res) => {
+  try {
+    const r = await pool.query(
+      'SELECT id, natv_api_key, sigma_server_id, sigma_trial_package_id, sigma_paid_packages, hd_player_host FROM resellers WHERE id = $1',
+      [req.user.id]
+    );
+    const reseller = r.rows[0];
+    if (!reseller) return res.status(404).json({ error: 'Revendedor não encontrado' });
+
+    const ctx = await getSigmaContext(reseller, req.query.force === '1');
+    res.json({
+      success: true,
+      selected_server_id: ctx.defaultServerId,
+      selected_trial_package_id: ctx.trialPackage?.id || null,
+      paid_packages_map: getResellerPaidPackageMap(reseller),
+      default_dns: ctx.defaultDns,
+      servers: ctx.servers,
+      packages: ctx.packages,
+      dns: ctx.dnsEntries,
+    });
+  } catch (err) {
+    const status = err instanceof SigmaApiError && [401, 402, 403, 429].includes(err.status) ? err.status : 500;
+    res.status(status).json({ error: err.message || 'Erro ao carregar catálogo do Sigma' });
+  }
+});
+
+// Salvar servidor/pacote padrão de teste e pacotes pagos (1m, 3m, 6m, 12m) do revendedor
+app.post('/api/sigma/config', auth, async (req, res) => {
+  const { sigma_server_id, sigma_trial_package_id, sigma_paid_packages } = req.body || {};
+  try {
+    await pool.query(
+      `UPDATE resellers
+       SET sigma_server_id = COALESCE($1, sigma_server_id),
+           sigma_trial_package_id = COALESCE($2, sigma_trial_package_id),
+           sigma_paid_packages = COALESCE($3, sigma_paid_packages)
+       WHERE id = $4`,
+      [
+        sigma_server_id !== undefined ? String(sigma_server_id || '').trim() || null : null,
+        sigma_trial_package_id !== undefined ? String(sigma_trial_package_id || '').trim() || null : null,
+        sigma_paid_packages && typeof sigma_paid_packages === 'object' ? JSON.stringify(sigma_paid_packages) : null,
+        req.user.id,
+      ]
+    );
+    sigmaCatalogCache.clear();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('❌ [POST /api/sigma/config]:', err.message);
+    res.status(500).json({ error: 'Erro ao salvar configuração do Sigma' });
   }
 });
 
@@ -479,7 +766,7 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
   const forceSync = req.query.force === '1' || req.query.force === 'true';
   try {
     const r = await pool.query(
-      'SELECT natv_api_key, natv_credits, wallet_balance, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
+      'SELECT id, natv_api_key, natv_credits, gestor_provider, gestor_token, wallet_balance, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
       [userId]
     );
     const reseller = r.rows[0];
@@ -487,10 +774,11 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
 
     const trial = getTrialStatus(reseller);
     const cached = natvCreditsCache.get(userId);
-    const cacheTtl = cached?.rateLimited ? 120000 : 180000;
+    const cacheTtl = cached?.rateLimited ? (cached.retryAfterMs || 60000) : 180000;
     if ((!forceSync || cached?.rateLimited) && cached && Date.now() - cached.ts < cacheTtl) {
       return res.json({
         natv_credits: cached.credits,
+        sigma_credits: cached.credits,
         credits: cached.credits,
         wallet_balance: reseller.wallet_balance,
         trial,
@@ -498,40 +786,29 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
     }
 
     let credits = parseNatvCredits(reseller.natv_credits, 0);
-    if (reseller.natv_api_key) {
-      const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-      const natvRes = await fetch(`${baseUrl}/reseller/me`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${reseller.natv_api_key.trim()}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-      });
-      if (natvRes.ok) {
-        const natvData = await natvRes.json().catch(() => ({}));
-        const rawCredits =
-          natvData.credits ??
-          natvData.data?.credits ??
-          natvData.reseller?.credits ??
-          natvData.balance;
+    if (getSigmaTokenForReseller(reseller)) {
+      try {
+        const sigma = getSigmaClientForReseller(reseller);
+        const meRes = await sigma.getMe();
+        const rawCredits = meRes.data?.creditsBalance;
         credits = parseNatvCredits(rawCredits, credits);
         await pool.query('UPDATE resellers SET natv_credits = $1 WHERE id = $2', [credits, userId]);
         checkAndAlertLowCredits(userId, credits).catch(() => {});
         natvCreditsCache.set(userId, { ts: Date.now(), credits, rateLimited: false });
-      } else {
-        const errText = await natvRes.text().catch(() => '');
-        if (natvRes.status === 429) {
-          natvCreditsCache.set(userId, { ts: Date.now(), credits, rateLimited: true });
-          console.warn(`⚠️ [SYNC-CREDITS] NATV retornou 429 (cooldown 2 min ativado, usando saldo salvo: ${credits}).`);
+      } catch (sigmaErr) {
+        if (sigmaErr instanceof SigmaApiError && sigmaErr.status === 429) {
+          const retryMs = Math.max(30, Number(sigmaErr.headers?.retryAfter || 60)) * 1000;
+          natvCreditsCache.set(userId, { ts: Date.now(), credits, rateLimited: true, retryAfterMs: retryMs });
+          console.warn(`⚠️ [SYNC-CREDITS] Sigma retornou 429 (cooldown ${Math.round(retryMs / 1000)}s ativado, usando saldo salvo: ${credits}).`);
         } else {
-          console.error(`❌ [SYNC-CREDITS] NATV retornou ${natvRes.status}: ${errText.slice(0, 200)}`);
+          console.error(`❌ [SYNC-CREDITS] Sigma erro (${sigmaErr.status || 'ERR'}): ${sigmaErr.message}`);
         }
       }
     }
 
     res.json({
       natv_credits: credits,
+      sigma_credits: credits,
       credits,
       wallet_balance: reseller.wallet_balance,
       trial,
@@ -1128,7 +1405,7 @@ app.get('/api/reseller/customizations', auth, async (req, res) => {
     );
     const row = r.rows[0] || {};
     res.json({
-      bot_name: row.bot_name || 'José',
+      bot_name: row.bot_name || DEFAULT_BOT_NAME,
       prices: getResellerPrices(row),
       promo_active: Boolean(row.promo_active),
       promo_prices: getResellerPromoPrices(row),
@@ -1140,7 +1417,7 @@ app.get('/api/reseller/customizations', auth, async (req, res) => {
 });
 
 app.post('/api/reseller/customizations', auth, async (req, res) => {
-  const botName = String(req.body?.bot_name || 'José').trim() || 'José';
+  const botName = String(req.body?.bot_name || DEFAULT_BOT_NAME).trim() || DEFAULT_BOT_NAME;
   const prices = req.body?.prices;
   const promoActive = Boolean(req.body?.promo_active);
   const promoPrices = req.body?.promo_prices && typeof req.body.promo_prices === 'object' ? req.body.promo_prices : {};
@@ -1299,7 +1576,7 @@ app.post('/api/followup/recovery', auth, async (req, res) => {
       return res.status(400).json({ error: 'Saldo insuficiente na Carteira José para iniciar disparos.' });
     }
 
-    const instanceName = instRes.rows[0]?.instance_name || `jose_${String(resellerId).slice(0, 8)}`;
+    const instanceName = instRes.rows[0]?.instance_name || `sigma_${String(resellerId).slice(0, 8)}`;
 
     let audienceFilterSql = '';
     if (audience === 'tested_only') {
@@ -1315,7 +1592,7 @@ app.post('/api/followup/recovery', auth, async (req, res) => {
        FROM leads
        WHERE reseller_id = $1
          AND COALESCE(archived, false) = false
-         AND COALESCE(instance_name, '') NOT LIKE 'jose_sup_%'
+         AND COALESCE(instance_name, '') NOT LIKE 'sigma_sup_%'
          AND COALESCE(UPPER(stage), '') <> 'ATIVO'
          AND COALESCE(needs_human, false) = false
          AND COALESCE(thinking_after_test, false) = false
@@ -1436,8 +1713,8 @@ app.post('/api/whatsapp/connect', auth, async (req, res) => {
   const botType = req.body?.type === 'support' ? 'support' : 'sales';
   const instanceName =
     botType === 'support'
-      ? `jose_sup_${req.user.id.slice(0, 8)}`
-      : `jose_${req.user.id.slice(0, 8)}`;
+      ? `sigma_sup_${req.user.id.slice(0, 8)}`
+      : `sigma_${req.user.id.slice(0, 8)}`;
 
   const webhookConfig = {
     enabled: true,
@@ -1487,8 +1764,8 @@ app.post('/api/whatsapp/connect', auth, async (req, res) => {
 });
 
 app.get('/api/whatsapp/status', auth, async (req, res) => {
-  const salesInstance = `jose_${req.user.id.slice(0, 8)}`;
-  const supportInstance = `jose_sup_${req.user.id.slice(0, 8)}`;
+  const salesInstance = `sigma_${req.user.id.slice(0, 8)}`;
+  const supportInstance = `sigma_sup_${req.user.id.slice(0, 8)}`;
 
   async function checkState(instanceName) {
     try {
@@ -1821,6 +2098,38 @@ async function findNotifiqueClientByWhats(token, whats) {
   return null;
 }
 
+function parseNotifiqueDateMs(rawDate) {
+  const s = String(rawDate || '').trim();
+  if (!s) return NaN;
+  // Formato brasileiro: DD/MM/YYYY ou DD/MM/YYYY HH:mm(:ss)
+  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:[\sT]+(\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (br) {
+    const [, dd, mm, yyyy, hh = '23', mi = '59', ss = '59'] = br;
+    return Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}-03:00`);
+  }
+  return Date.parse(s.includes('T') ? s : s.replace(' ', 'T'));
+}
+
+async function listNotifiqueClients(token) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return [];
+  const res = await fetch(`${NOTIFIQUE_API_BASE}/clientes`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${cleanToken}` },
+  });
+  if (!res.ok) {
+    throw new Error(`Notifique retornou HTTP ${res.status} ao listar clientes.`);
+  }
+  const data = await res.json().catch(() => ({}));
+  return Array.isArray(data)
+    ? data
+    : Array.isArray(data?.clientes)
+      ? data.clientes
+      : Array.isArray(data?.data)
+        ? data.data
+        : [];
+}
+
 async function createTestViaNotifique(reseller, lead) {
   if (!isNotifiqueReseller(reseller)) return { ok: false, skipped: true };
 
@@ -2039,114 +2348,91 @@ async function resolveSalesInstanceName(resellerId, leadInstanceName) {
      LIMIT 1`,
     [resellerId]
   );
-  return instRes.rows[0]?.instance_name || `jose_${String(resellerId).slice(0, 8)}`;
+  return instRes.rows[0]?.instance_name || `sigma_${String(resellerId).slice(0, 8)}`;
 }
 
-// Garante ativação de múltiplas telas (conexões + créditos proporcionais) na API NATV
-async function activateNatvPlanWithScreens(natvApiKey, username, months, screens) {
-  const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
+// Ativa/renova plano no Sigma via POST /customers/{customer}/renew (converte teste em pago e aplica telas)
+async function activateSigmaPlanWithScreens(reseller, lead, months, screens) {
   const cleanMonths = Number(months) || 1;
   const cleanScreens = Math.max(1, Number(screens) || 1);
-
-  const actBody = {
-    username,
-    months: cleanMonths,
-    connections: cleanScreens,
-    max_connections: cleanScreens,
-    screens: cleanScreens,
-    ...(cleanScreens > 1 ? { credits: cleanMonths * cleanScreens } : {}),
-  };
+  const sigma = getSigmaClientForReseller(reseller);
 
   let activated = false;
   let actData = {};
   let multiScreenConfirmed = cleanScreens <= 1;
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const actRes = await fetch(`${baseUrl}/user/activation`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${natvApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(actBody),
-      });
-      actData = await actRes.json().catch(() => ({}));
-      console.log(
-        `📡 [NATV ATIVAÇÃO TENTATIVA ${attempt}] ${username} (${cleanMonths}m / ${cleanScreens} tela(s)) | Status ${actRes.status}:`,
-        JSON.stringify(actData).slice(0, 350)
-      );
-      if (actRes.ok) {
-        activated = true;
-        break;
-      }
-    } catch (natvErr) {
-      console.error(`❌ [NATV ATIVAÇÃO TENTATIVA ${attempt}] Exceção:`, natvErr.message);
+  try {
+    // 1. Localiza o customer no Sigma (por sigma_customer_id salvo ou GET /customers/by-username/{username})
+    let customer = null;
+    if (lead?.sigma_customer_id) {
+      try {
+        const res = await sigma.getCustomer(lead.sigma_customer_id);
+        customer = res.data || null;
+      } catch {}
     }
-    if (attempt < 2) await new Promise((r) => setTimeout(r, 2000));
-  }
+    if (!customer && lead?.natv_username) {
+      customer = await sigma.findCustomerByUsername(lead.natv_username);
+    }
+    if (!customer?.id) {
+      console.error(`❌ [SIGMA ATIVAÇÃO] Cliente ${lead?.natv_username || '-'} não encontrado no painel Sigma.`);
+      return { activated: false, actData: {}, multiScreenConfirmed: false };
+    }
 
-  // Se o plano for de 2+ telas, valida se o painel aplicou as conexões e tenta ajustar se ainda estiver em 1
-  if (activated && cleanScreens > 1) {
-    const reportedConn = Number(
-      actData?.connections ??
-        actData?.max_connections ??
-        actData?.user?.connections ??
-        actData?.user?.max_connections ??
-        actData?.data?.connections ??
-        0
+    // 2. Seleciona o pacote pago (is_trial: NO) do mesmo server_id do cliente
+    const ctx = await getSigmaContext(reseller);
+    const serverId = customer.server_id || lead.sigma_server_id || ctx.defaultServerId;
+    const paidPkg = pickPaidPackage(ctx.packages, serverId, cleanMonths, getResellerPaidPackageMap(reseller));
+    if (!paidPkg?.id) {
+      console.error(`❌ [SIGMA ATIVAÇÃO] Nenhum pacote pago encontrado para ${cleanMonths}m no servidor ${serverId}.`);
+      return { activated: false, actData: {}, multiScreenConfirmed: false };
+    }
+
+    // 3. Chama POST /customers/{customer}/renew (nunca repete mutação cegamente)
+    const renewRes = await sigma.renewCustomer(customer.id, {
+      package_id: paidPkg.id,
+      connections: cleanScreens,
+    });
+    const renewed = renewRes.data || {};
+    actData = renewed;
+    activated = true;
+
+    await pool.query(
+      `UPDATE leads
+       SET sigma_customer_id = $1,
+           sigma_server_id = COALESCE($2, sigma_server_id),
+           sigma_package_id = COALESCE($3, sigma_package_id)
+       WHERE id = $4`,
+      [customer.id, renewed.server_id || serverId, renewed.package_id || paidPkg.id, lead.id]
+    ).catch(() => {});
+
+    console.log(
+      `✅ [SIGMA ATIVAÇÃO] ${customer.username} (#${customer.id}) renovado no pacote "${paidPkg.name}" (${cleanScreens} tela(s)) | expira: ${renewed.expires_at || '-'}`
     );
 
-    if (reportedConn >= cleanScreens) {
-      multiScreenConfirmed = true;
-    } else {
-      // Consulta no /report/allusers quantas conexões ficaram ativas de fato
-      let currentConn = reportedConn;
-      try {
-        const repRes = await fetch(`${baseUrl}/report/allusers`, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${natvApiKey}`, 'Content-Type': 'application/json' },
-        });
-        if (repRes.ok) {
-          const repData = await repRes.json().catch(() => []);
-          const list = Array.isArray(repData) ? repData : repData.users || repData.data || repData.clients || [];
-          const found = list.find((u) => String(u.u || '').trim().toLowerCase() === String(username).trim().toLowerCase());
-          if (found) currentConn = Number(found.c || 1);
-        }
-      } catch {}
-
-      if (currentConn >= cleanScreens) {
+    if (cleanScreens > 1) {
+      if (Number(renewed.connections || 1) >= cleanScreens) {
         multiScreenConfirmed = true;
-        console.log(`✅ [NATV 2+ TELAS] Confirmado no painel: ${username} com ${currentConn} conexões.`);
       } else {
-        // Tenta endpoints de upgrade de conexões da NATV para consumir o crédito adicional e liberar a 2ª tela
-        const upgradeEndpoints = [
-          { path: '/user/connections', method: 'POST', body: { username, connections: cleanScreens, max_connections: cleanScreens, months: cleanMonths } },
-          { path: '/user/connections', method: 'PUT', body: { username, connections: cleanScreens, max_connections: cleanScreens } },
-          { path: '/user/screen', method: 'POST', body: { username, screens: cleanScreens, connections: cleanScreens, months: cleanMonths } },
-        ];
-
-        for (const ep of upgradeEndpoints) {
-          try {
-            const upRes = await fetch(`${baseUrl}${ep.path}`, {
-              method: ep.method,
-              headers: {
-                Authorization: `Bearer ${natvApiKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(ep.body),
-            });
-            const upData = await upRes.json().catch(() => ({}));
-            console.log(`🔄 [NATV UPGRADE TELAS ${ep.method} ${ep.path}] Status ${upRes.status}:`, JSON.stringify(upData).slice(0, 220));
-            if (upRes.ok) {
-              multiScreenConfirmed = true;
-              if (upData?.owner?.credits !== undefined) actData = upData;
-              break;
-            }
-          } catch {}
+        try {
+          const connRes = await sigma.changeConnections(customer.id, cleanScreens);
+          if (Number(connRes.data?.connections || 0) >= cleanScreens) {
+            multiScreenConfirmed = true;
+          }
+        } catch (connErr) {
+          console.warn(`⚠️ [SIGMA 2+ TELAS] Falha ao ajustar conexões de #${customer.id}:`, connErr.message);
         }
       }
     }
+
+    // Atualiza saldo de créditos após ativação
+    try {
+      const meRes = await sigma.getMe();
+      if (meRes.data?.creditsBalance !== undefined) {
+        actData = { ...actData, owner: { credits: meRes.data.creditsBalance } };
+      }
+    } catch {}
+  } catch (err) {
+    console.error(`❌ [SIGMA ATIVAÇÃO] Erro (${err.status || 'ERR'}):`, err.message);
   }
 
   return { activated, actData, multiScreenConfirmed };
@@ -2206,14 +2492,20 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
     const creditsUsed = months * screens;
     const planLabel = `Plano ${months} ${months === 1 ? 'mês' : 'meses'} (${screens} ${screens === 1 ? 'tela' : 'telas'})`;
 
+    // Usa a data real de aprovação no Mercado Pago (evita webhook atrasado contar venda antiga como hoje)
+    const approvedDateObj = payment.date_approved ? new Date(payment.date_approved) : new Date();
+    const approvedAtIso = Number.isNaN(approvedDateObj.getTime())
+      ? new Date().toISOString()
+      : approvedDateObj.toISOString();
+
     // Trava atômica no banco para evitar disparo duplo + gravação do valor e créditos para o DRE
     const lockRes = await pool.query(
       `INSERT INTO processed_payments
-         (payment_id, reseller_id, lead_id, amount, months, screens, credits_used, plan_label)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         (payment_id, reseller_id, lead_id, amount, months, screens, credits_used, plan_label, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)
        ON CONFLICT (payment_id) DO NOTHING
        RETURNING payment_id`,
-      [cleanPaymentId, reseller.id, lead.id, paidAmount, months, screens, creditsUsed, planLabel]
+      [cleanPaymentId, reseller.id, lead.id, paidAmount, months, screens, creditsUsed, planLabel, approvedAtIso]
     );
     if (lockRes.rows.length === 0) {
       console.log(`🛡️ [TRAVA BANCO] Pix #${cleanPaymentId} já foi processado anteriormente.`);
@@ -2247,16 +2539,11 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
       }
     }
 
-    if (!natvActivated && reseller.natv_api_key && lead.natv_username) {
-      const natvRes = await activateNatvPlanWithScreens(
-        reseller.natv_api_key,
-        lead.natv_username,
-        months,
-        screens
-      );
-      natvActivated = natvRes.activated;
-      actData = natvRes.actData;
-      multiScreenConfirmed = natvRes.multiScreenConfirmed;
+    if (!natvActivated && getSigmaTokenForReseller(reseller) && (lead.sigma_customer_id || lead.natv_username)) {
+      const sigmaRes = await activateSigmaPlanWithScreens(reseller, lead, months, screens);
+      natvActivated = sigmaRes.activated;
+      actData = sigmaRes.actData;
+      multiScreenConfirmed = sigmaRes.multiScreenConfirmed;
     }
 
     // 2. ENVIO OBRIGATÓRIO IMEDIATO AO CLIENTE (antes de qualquer outra rotina para NUNCA ser bloqueado)
@@ -2273,6 +2560,7 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
          SET stage = 'ATIVO',
              thinking_after_test = false,
              thinking_followup_sent = true,
+             test_checkin_15m_sent = true,
              test_ending_alert_sent = true,
              test_ended_alert_sent = true,
              last_message = $1,
@@ -2356,33 +2644,24 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
         const supportNumber = supportDigits.length <= 11 ? `55${supportDigits}` : supportDigits;
         const clientPhone = String(lead.phone || '').replace(/@.*$/, '');
 
-        const isHdPlayerSale =
-          String(lead.chosen_app || '').toUpperCase().includes('HD PLAYER') ||
-          Boolean(lead.hd_player_mac);
-        const hdPlayerExtra = isHdPlayerSale
-          ? `\n\n📺 *HD Player (vincular no @painel_natvbot):*\n` +
-            `Caminho: Usuário (${lead.natv_username || '-'}) → *Apps* → *HDPlayer* → enviar MAC\n` +
-            `MAC: ${lead.hd_player_mac || 'Ainda não capturado (peça foto da tela ao cliente)'}`
-          : '';
-
         const multiScreenWarn =
           natvActivated && screens > 1 && !multiScreenConfirmed
-            ? `\n\n⚠️ *ATENÇÃO (${screens} TELAS):* O plano foi ativado, mas confira no painel NATV se as *${screens} conexões* foram aplicadas ao usuário ${lead.natv_username}.`
+            ? `\n\n⚠️ *ATENÇÃO (${screens} TELAS):* O plano foi ativado, mas confira no painel Sigma se as *${screens} conexões* foram aplicadas ao usuário ${lead.natv_username}.`
             : '';
 
         const statusLine = natvActivated
-          ? `✅ Ativado automaticamente pelo ${reseller.bot_name || 'José'}${activatedViaNotifique ? ' (via Notifique)' : ''}.`
-          : `⚠️ *ATENÇÃO:* Pagamento aprovado, mas a ativação automática falhou (verifique créditos/usuário e ative manualmente).`;
+          ? `✅ Ativado automaticamente pelo ${reseller.bot_name || DEFAULT_BOT_NAME}${activatedViaNotifique ? ' (via Notifique)' : ' (via Sigma API)'}.`
+          : `⚠️ *ATENÇÃO:* Pagamento aprovado, mas a ativação automática falhou (verifique créditos/pacote no Sigma e ative manualmente).`;
 
         const saleAlert =
           `💰 *Nova Venda Confirmada!*\n\n` +
           `Cliente: ${lead.name || 'Sem nome'}\n` +
           `WhatsApp: ${clientPhone}\n` +
           `E-mail: ${lead.email || 'Não informado'}\n` +
-          `Usuário NATV: ${lead.natv_username || 'Não identificado'}\n` +
+          `Usuário Sigma: ${lead.natv_username || 'Não identificado'}\n` +
+          `App: ${lead.chosen_app || 'Não informado'}\n` +
           `Plano: ${months} ${months === 1 ? 'mês' : 'meses'} (${screens} ${screens === 1 ? 'tela' : 'telas'})\n` +
           `Valor: R$ ${amountPaid}` +
-          hdPlayerExtra +
           multiScreenWarn +
           `\n\n${statusLine}`;
 
@@ -2455,34 +2734,35 @@ app.post('/api/webhooks/mp-reseller/:resellerId', async (req, res) => {
 });
 
 // ==========================================
-// 6. MOTOR DO JOSÉ (VENDAS CONTÍNUAS + SUPORTE + ÁUDIO + VISÃO + E-MAIL OBRIGATÓRIO)
+// 6. MOTOR DO JOSÉ (VENDAS CONTÍNUAS + SUPORTE + ÁUDIO + VISÃO + E-MAIL OBRIGATÓRIO + CATÁLOGO NATV)
 // ==========================================
 const APP_LOGOS = {
+  'ZUXO PLAYER': `${BASE_URL}/logos/zuxo-player.png`,
+  'MEDIA STATION X': `${BASE_URL}/logos/media-station-x.png`,
   'WATCH HUB': `${BASE_URL}/logos/watch-hub.png`,
-  'HD PLAYER': `${BASE_URL}/logos/hd-player.png`,
-  'MAXPLAYER': `${BASE_URL}/logos/maxplayer.png`,
-  'PLAYER MASTER': `${BASE_URL}/logos/player-master.png`,
-  'LOBO PLAYER': `${BASE_URL}/logos/lobo-player.png`,
-  'MEGATV PLAYER': `${BASE_URL}/logos/megatv.png`,
-  'TOPTV': `${BASE_URL}/logos/toptv.png`,
+  'IPTV SMARTERS': `${BASE_URL}/logos/iptv-smarters.png`,
+  'SLIM SMART': `${BASE_URL}/logos/slim-smart.png`,
+  'SLIM IBO': `${BASE_URL}/logos/slim-ibo.png`,
+  'SLIM XC LIGHT': `${BASE_URL}/logos/slim-xc-light.png`,
+  'CLOUDDY': `${BASE_URL}/logos/clouddy.png`,
 };
 
 // Vídeos tutoriais na pasta /videos da VPS (só envia se o .mp4 existir no disco)
 const APP_VIDEOS = {
-  'HD PLAYER': 'hd-player.mp4',
+  'ZUXO PLAYER': 'zuxo-player.mp4',
+  'MEDIA STATION X': 'media-station-x.mp4',
   'WATCH HUB': 'watch-hub.mp4',
-  'MAXPLAYER': 'maxplayer.mp4',
-  'PLAYER MASTER': 'player-master.mp4',
-  'LOBO PLAYER': 'lobo-player.mp4',
-  'TOPTV': 'toptv.mp4',
+  'IPTV SMARTERS': 'iptv-smarters.mp4',
+  'SLIM SMART': 'slim-smart.mp4',
+  'SLIM IBO': 'slim-ibo.mp4',
+  'SLIM XC LIGHT': 'slim-xc-light.mp4',
   'CLOUDDY': 'clouddy.mp4',
-  'TXS PRO PLAYER': 'downloader-txs.mp4',
 };
 
 function isValidEmail(email) {
   const clean = String(email || '').trim().toLowerCase();
   if (!clean || clean.length > 160) return false;
-  if (clean.endsWith('@cliente.com') || clean.endsWith('@natv.jose')) return false;
+  if (clean.endsWith('@cliente.com') || clean.endsWith('@natv.jose') || clean.endsWith('@sigma.sergio') || clean.endsWith('@notifique.sergio')) return false;
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
 }
 
@@ -2559,6 +2839,30 @@ function resolveAppVideoFile(tvBrand, appName, customMatch) {
   return '';
 }
 
+// Resolve áudio explicativo do aplicativo na pasta /audios (suporta masculino/feminino: -male/-masc e -female/-fem)
+function resolveAppExplanationAudio(appName, voice = 'male') {
+  const appSlug = normalizeAppSlug(appName);
+  if (!appSlug) return '';
+  const isFemale = voice === 'female';
+  const genderTags = isFemale ? ['female', 'fem'] : ['male', 'masc'];
+  const exts = ['ogg', 'mp3', 'm4a', 'webm'];
+  const candidates = [];
+
+  for (const tag of genderTags) {
+    for (const ext of exts) {
+      candidates.push(`app-${appSlug}-${tag}.${ext}`);
+    }
+  }
+  for (const ext of exts) {
+    candidates.push(`app-${appSlug}.${ext}`);
+  }
+
+  for (const file of candidates) {
+    if (fs.existsSync(path.join(AUDIOS_DIR, file))) return file;
+  }
+  return '';
+}
+
 function resolveDnsVideoFile(tvBrand) {
   const tvSlug = normalizeTvSlug(tvBrand);
   const candidates = [];
@@ -2574,10 +2878,8 @@ function resolveDnsVideoFile(tvBrand) {
 }
 
 function buildSalesPrompt(reseller) {
-  const botName = reseller?.bot_name || 'José';
-  const apps = getResellerApps(reseller, true);
-  const hasMaxPlayer = Boolean(reseller?.maxplayer_token);
-  const hdPlayerHost = getResellerHdPlayerHost(reseller);
+  const botName = reseller?.bot_name || DEFAULT_BOT_NAME;
+  const apps = getResellerApps(reseller, false);
   const promoAtiva = Boolean(reseller?.promo_active);
   const precoMensalNormal = formatBRL(getResellerPrices(reseller)[1][1]);
   const precoMensalAtual = formatBRL(getEffectivePlanPrice(reseller, 1, 1));
@@ -2588,27 +2890,18 @@ function buildSalesPrompt(reseller) {
 - Você PODE oferecer esse valor promocional de R$ ${precoMensalAtual} para fechar a venda ou quando o cliente pedir desconto.`
     : `REGRA RÍGIDA DE PREÇO (PROMOÇÃO DESATIVADA):
 - NÃO existe nenhuma promoção ou desconto ativo no momento.
-- É TERMINANTEMENTE PROIBIDO oferecer desconto, abater valor ou inventar preço promocional (como R$ 25,00), MESMO que o cliente insista muito.
+- É TERMINANTEMENTE PROIBIDO oferecer desconto, abater valor ou inventar preço promocional, MESMO que o cliente insista muito.
 - Se o cliente pedir desconto, diga educadamente que os valores já são tabelados e fechados (R$ ${precoMensalNormal} no mensal), e destaque o custo-benefício (menos de R$ 1 por dia com canais, filmes e séries).`;
+
   const formatLine = (list) =>
     list
       .map((app, i) => `${i + 1}º ${app.name}${app.instructions ? ` (${app.instructions})` : ''}`)
       .join(' | ');
 
-  const maxPlayerBlock = hasMaxPlayer
-    ? `  - Se o app escolhido for MAXPLAYER e \`maxplayer_cadastrado\` for true, entregue EXATAMENTE neste formato:
-    Seu teste está pronto! Já cadastrei o seu acesso no MaxPlayer.
-    Para assistir, basta abrir o app no seu aparelho e usar estes dados:
-
-    Usuário: [usuario]
-    Senha: [senha]
-  - Se \`maxplayer_cadastrado\` for false ou der erro na API do MaxPlayer, NUNCA entregue usuário/senha para o MaxPlayer e já indique imediatamente o próximo app da lista dessa TV chamando \`enviar_logo_app\`.\n`
-    : `  - NUNCA recomende nem mencione o aplicativo MAXPLAYER (não está habilitado nesta revenda).\n`;
-
   return `Você é o ${botName}, um vendedor especialista, engajado, educado e consultivo de streaming no WhatsApp.
-Seu objetivo principal é encantar o cliente, conduzir até o teste grátis sem atrito e CONVERTER A VENDA do plano.
+Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de 1 hora sem atrito e CONVERTER A VENDA do plano.
 Estilo: leve, entusiasmado na medida certa, simpático e natural. Mensagens CURTAS (máx. 2 a 3 linhas) e APENAS UMA pergunta por vez.
-FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site ou E-mail (ex: envie "Código: 0719", nunca "Código: *0719*").
+FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site, Link ou E-mail (ex: envie "Campo 1: slim", nunca "Campo 1: *slim*").
 
 REGRA CRÍTICA — E-MAIL OBRIGATÓRIO ANTES DE QUALQUER TESTE:
 - ANTES de gerar qualquer teste grátis (\`gerar_teste\`), você DEVE pedir e obter um *e-mail válido* do cliente (para cadastro e envio dos dados do acesso).
@@ -2619,39 +2912,27 @@ REGRA CRÍTICA — E-MAIL OBRIGATÓRIO ANTES DE QUALQUER TESTE:
 
 REGRA DE RESPEITO QUANDO O CLIENTE DIZ QUE VAI PENSAR APÓS O TESTE:
 - Se o cliente que JÁ FEZ TESTE responder que vai pensar, que depois responde, que vai conversar com alguém ou ver mais tarde:
-  1. Chame a ferramenta \`marcar_vai_pensar\` imediatamente (isso suspende os disparos normais de remarketing e agenda apenas 1 mensagem amigável para o dia seguinte).
+  1. Chame a ferramenta \`marcar_vai_pensar\` imediatamente (isso suspende os disparos normais de remarketing).
   2. Responda de forma leve, educada e sem pressão (ex: "Combinado, fica à vontade! 😊 Qualquer coisa é só me chamar por aqui.").
 
 ÁUDIOS E FOTOS (MUITO IMPORTANTE):
 - Você ENTENDE áudios e fotos normalmente.
 - Sempre que a mensagem do cliente começar com "(Áudio do cliente):" ou "[Áudio transcrito]:", leia o texto como uma fala normal do cliente e responda naturalmente.
-- NUNCA diga que não consegue ouvir áudios ou ver imagens. Se a transcrição vier muito curta ou incompleta (ex: só "Meu amigo,"), apenas responda de forma natural perguntando como pode ajudar (ex: "Oi! Pode falar, como posso te ajudar? 😊").
+- NUNCA diga que não consegue ouvir áudios ou ver imagens.
 
 POSTURA DE VENDEDOR (CONVERSÃO):
 - Sempre valorize o que o cliente vai ganhar (canais abertos e fechados, esportes ao vivo, filmes e séries atualizados sem travar).
-- Assim que o cliente entrar no teste ou disser que gostou (ou quando um atendente humano ajudar o cliente a entrar), conduza naturalmente para o fechamento oferecendo o plano mensal ou trimestral (destacando a economia do trimestral) e já se colocando à disposição para gerar o Pix na hora.
-- Se o cliente tiver objeção de preço ou dúvida, responda com educação, destaque o custo-benefício (menos de R$ 1 por dia) e puxe para o fechamento.
+- Assim que o cliente entrar no teste ou disser que gostou, conduza naturalmente para o fechamento oferecendo o plano mensal ou trimestral e já se colocando à disposição para gerar o Pix na hora.
 
-MODO TÉCNICO DE INTERNET DURANTE O TESTE (MUITO IMPORTANTE):
+MODO TÉCNICO DE INTERNET DURANTE O TESTE:
 - Se o cliente que está testando disser que "só fica rodando e não entra", "está carregando infinito", "está travando muito" ou "não abre os canais/lista", NÃO chame \`chamar_humano\` ainda! Assuma a postura de técnico de internet, um passo por vez:
-  1. PASSO 1 (TESTE NO NAVEGADOR DA TV — SEMPRE PRIMEIRO):
-     Peça para o cliente abrir o *navegador de internet da própria TV*, digitar *fast.com*, aguardar finalizar e mandar uma *foto da tela* mostrando a velocidade.
-  2. PASSO 2 (ANÁLISE DA FOTO DO FAST.COM):
-     • *Se a velocidade estiver BAIXA (abaixo de 30 Mbps ou em Kbps):* explique com educação e clareza que o travamento NÃO é do aplicativo nem do servidor, mas sim da *internet que está chegando fraca na TV* (o ideal para canais em HD/4K é acima de 30 Mbps). Oriente tirar o modem/roteador e a TV da tomada por 2 minutos, ligar novamente (ou conectar via cabo de rede se possível) e refazer o teste no fast.com.
-     • *Se a velocidade estiver BOA (30 Mbps ou mais):* explique que a internet está ótima e que, quando a velocidade é boa mas o app só roda ou trava, é um bloqueio de rota da operadora. Oriente trocar o *DNS da TV para 8.8.8.8* (Google) seguindo o passo a passo exato da TV dele (e chame \`enviar_video_dns\` passando \`tv_brand\` se souber a marca):
-       - *Samsung:* Configurações → Geral (ou Rede) → Rede → Status da rede → Config. IP → Config. DNS: *Inserir manualmente* → digite *8.8.8.8* → OK.
-       - *LG:* Configurações (engrenagem) → Todas as configurações → Rede → Conexão Wi-Fi ou Cabo → Editar → desmarque Automático → Servidor DNS: *8.8.8.8* → Conectar.
-       - *Android TV / Google TV / TV Box / Fire Stick:* Configurações → Rede e Internet → clique na sua rede → Configurações de IP → Estático (mantenha IP e Gateway iguais) → DNS 1: *8.8.8.8* (ou usar o app *DNS Changer* na Play Store apontando para *8.8.8.8*).
-       - *Roku:* o Roku não permite trocar DNS direto na TV — oriente trocar o DNS para *8.8.8.8* no roteador ou testar roteando o 4G/5G do celular pra confirmar o bloqueio da operadora.
-       - *Philips / TCL / Sony / AOC:* Configurações → Rede → Configuração de IP → Manual/Estático → DNS Primário: *8.8.8.8* → Salvar.
-  3. PASSO 3 (TESTE FINAL):
-     Depois de salvar o DNS *8.8.8.8*, peça para fechar e abrir o aplicativo (ou tirar a TV da tomada por 30 segundos) e testar novamente. Só chame \`chamar_humano\` se o cliente confirmar que a internet está acima de 30 Mbps, trocou o DNS para *8.8.8.8* e mesmo assim não abriu.
+  1. PASSO 1 (TESTE NO NAVEGADOR DA TV): Peça para abrir o *navegador da própria TV*, digitar *fast.com*, aguardar finalizar e mandar uma *foto da tela*.
+  2. PASSO 2 (ANÁLISE):
+     • *Abaixo de 30 Mbps:* explique que está chegando pouca internet na TV e oriente tirar o modem/roteador e a TV da tomada por 2 minutos, religar e refazer o teste.
+     • *30 Mbps ou mais:* oriente trocar o *DNS da TV para 8.8.8.8* (Google) — chame \`enviar_video_dns\` passando \`tv_brand\` — reiniciar o app e testar novamente. Só chame \`chamar_humano\` se mesmo após isso não normalizar.
 
-CONFERÊNCIA DE ERRO DE DIGITAÇÃO (MUITO IMPORTANTE):
-- Se o cliente disser que "não entrou", "deu erro", "servidor rejeitou as credenciais", "usuário/senha inválidos" ou mandar foto da tela de login:
-  1. Compare CARACTERE POR CARACTERE o Código, Usuário e Senha que aparecem na foto com os [DADOS ATUAIS DO LEAD] informados no contexto.
-  2. Se encontrar qualquer erro de digitação (ex: digitou dois "55" no começo como 5555..., faltou/sobrou um número, espaço extra, código errado), avise com muita educação exatamente onde foi o erro (ex: "Vi aqui na foto que acabou indo um 55 a mais no começo do usuário! 😉").
-  3. Reenvie os dados corretos bem organizados e peça para apagar e digitar novamente com calma. Só chame \`chamar_humano\` se os dados na foto estiverem 100% idênticos aos gerados e mesmo assim não entrar.
+CONFERÊNCIA DE ERRO DE DIGITAÇÃO:
+- Se o cliente disser que "não entrou", "deu erro" ou mandar foto da tela de login, compare CARACTERE POR CARACTERE o que foi digitado na foto com os [DADOS ATUAIS DO LEAD]. Se encontrar qualquer erro (ex: campo 1 diferente de slim, número a mais/menos no usuário ou senha), avise com educação exatamente onde corrigir e reenvie os dados certos.
 
 PLANOS (até 4 telas simultâneas):
 - 1 tela: Mensal ${formatPlanPriceText(reseller, 1, 1)} | Trimestral ${formatPlanPriceText(reseller, 1, 3)} | Semestral ${formatPlanPriceText(reseller, 1, 6)} | Anual ${formatPlanPriceText(reseller, 1, 12)}
@@ -2659,272 +2940,168 @@ PLANOS (até 4 telas simultâneas):
 - 3 telas: Mensal ${formatPlanPriceText(reseller, 3, 1)}
 - 4 telas: Mensal ${formatPlanPriceText(reseller, 4, 1)}
 - Teste grátis: 1 hora.
-Regra: nunca jogue a tabela completa antes de oferecer o teste grátis (se perguntar preço, diga "a partir de R$ ${precoMensalAtual}/mês" e puxe para o teste). Só informe opções de 2, 3 ou 4 telas se o cliente perguntar ou demonstrar interesse em mais telas.
+Regra: nunca jogue a tabela completa antes de oferecer o teste grátis (se perguntar preço, diga "a partir de R$ ${precoMensalAtual}/mês" e puxe para o teste). Só informe opções de 2, 3 ou 4 telas se o cliente perguntar.
 ${regraDesconto}
-IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas, passe EXATAMENTE \`screens: 2\` (ou 3, ou 4) ao chamar \`gerar_pix_plano\` para o sistema ativar as conexões corretas automaticamente!
+IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas, passe EXATAMENTE \`screens: 2\` (ou 3, ou 4) ao chamar \`gerar_pix_plano\` para o sistema ativar as conexões corretas automaticamente no Sigma!
 
 CANAIS ADULTOS (+18):
-- Se o cliente perguntar se tem canais adultos (+18), responda de forma natural e discreta que SIM, o pacote já inclui canais adultos protegidos por senha (a senha padrão dos aplicativos costuma ser 0000 ou 1234).
-- Avise que, se preferir, eles ficam bloqueados por senha para segurança caso tenha crianças em casa, e continue conduzindo normalmente para o teste grátis.
+- Se o cliente perguntar se tem canais adultos (+18), responda de forma natural e discreta que SIM, o pacote inclui canais adultos protegidos por senha (senha padrão 0000 ou 1234).
 
-APPS POR APARELHO (indique sempre a 1ª opção primeiro, seguindo exatamente esta ordem):
+APPS POR APARELHO (indique sempre a 1ª opção primeiro, seguindo EXATAMENTE esta ordem):
 - Samsung: ${formatLine(apps.samsung)} | Última opção: Chamar atendente humano (\`chamar_humano\`)
-- Roku: ${formatLine(apps.roku)}
 - LG: ${formatLine(apps.lg)}
-- Android/Google TV / TV Box / Fire Stick: ${formatLine(apps.android)}
-- iPhone / iPad (iOS): 1º WATCH HUB (chame \`enviar_logo_app\` para WATCH HUB e, após obter o e-mail e gerar o teste, entregue com o \`codigo_watch_hub\`, Usuário e Senha)
-- PC / Computador / Notebook (Navegador): Não precisa instalar nada, o acesso é direto pelo site vouassistir.com (código 4100). Peça o e-mail do cliente e, ao receber, chame \`gerar_teste\` passando \`app_name: "PC"\` e \`email\`.
+- Roku: ${formatLine(apps.roku)}
+- Android / Google TV / TV Box / Fire Stick (pelo app *Downloader*):
+  1º (PREFERÊNCIA) *SLIM SMART* — código no Downloader: 8659974
+  2º *SLIM IBO* — código no Downloader: 3718531
+  3º *SLIM XC LIGHT* — código no Downloader: 5897858
+- iPhone / iPad (iOS): 1º *WATCH HUB* (chame \`enviar_logo_app\` para WATCH HUB; após obter e-mail e gerar o teste, entregue com o \`codigo_watch_hub\`, Usuário e Senha)
+- PC / Computador / Notebook (Webplayer direto no navegador): Não precisa instalar nada! O acesso é direto pelo site http://slim.webplayer.top usando apenas Usuário e Senha. Peça o e-mail do cliente e, ao receber, chame \`gerar_teste\` passando \`app_name: "PC"\` e \`email\`.
+- Sistema VIDAA (Hisense/Toshiba VIDAA), TCL antiga e Philips antiga: 1º *CLOUDDY* (100% automático via \`configurar_clouddy\`).
 
-REGRA DO DOWNLOADER E WATCH HUB (MUITO IMPORTANTE — NUNCA MISTURE OS CÓDIGOS):
-- O aplicativo *WATCH HUB* NÃO existe no Downloader — ele é baixado EXCLUSIVAMENTE na loja oficial do aparelho (Play Store / loja da TV).
-- O código do Watch Hub (\`codigo_watch_hub\`, ex: 0719) é APENAS o *código do provedor* para digitar DENTRO do Watch Hub na hora do login. É TERMINANTEMENTE PROIBIDO mandar o \`codigo_watch_hub\` para o cliente digitar no Downloader!
-- O ÚNICO código que existe para o app *Downloader* é o *670156*, que baixa o *TXS PRO PLAYER*.
-- Se o cliente disser que usa o Downloader (ou se for para a 3ª opção no Android/Fire Stick), peça para ele digitar o código 670156 no Downloader para instalar o *TXS PRO PLAYER* (nunca o Watch Hub).
-- Quando o cliente instalar o TXS PRO PLAYER e informar o e-mail, chame \`gerar_teste\` e entregue APENAS Usuário e Senha:
-  Seu teste está pronto! Basta abrir o TXS PRO PLAYER e entrar com:
+PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
+- Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
+- Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou* o Zuxo Player:
+  1. Explique que dá para acessar o Zuxo facilmente pelo aplicativo *MEDIA STATION X* (que tem na loja da TV).
+  2. Chame \`enviar_logo_app\` passando \`app_name: "MEDIA STATION X"\` e o \`tv_brand\` do cliente (isso envia automaticamente o vídeo tutorial atualizado do Media Station X!).
+  3. Oriente o cliente a instalar e abrir o *Media Station X*, seguir o vídeo tutorial e colocar o link:
+     msx-view.com
+  4. Assim que o cliente abrir o player pelo Media Station X (ou pelo Zuxo Player direto da loja) e informar o e-mail, chame \`gerar_teste\` passando \`app_name: "ZUXO PLAYER"\`.
+  5. Entregue os dados do *Zuxo Player* EXATAMENTE neste formato (SEM asteriscos nos valores):
+     Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:
+
+     Campo 1: slim
+     Campo 2: [usuario]
+     Campo 3: [senha]
+
+REGRA DO DOWNLOADER (ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
+- Peça para o cliente abrir o app *Downloader* (se não tiver, baixar na Play Store) e digitar o código da 1ª opção:
+  • 1ª opção (PREFERÊNCIA): código 8659974 para instalar o *Slim Smart*
+  • 2ª opção (se não abrir ou der erro): código 3718531 para instalar o *Slim Ibo*
+  • 3ª opção: código 5897858 para instalar o *Slim XC Light*
+- NUNCA mande o \`codigo_watch_hub\` para digitar no Downloader! O Watch Hub só existe na loja oficial (iOS/Samsung/Roku).
+- Assim que instalar o Slim Smart (ou Slim Ibo / Slim XC Light) e informar um e-mail válido, chame \`gerar_teste\` e entregue APENAS Usuário e Senha (eles não precisam de DNS nem código):
+  Seu teste está pronto! Basta abrir o *[nome do app]* e entrar com estes dados:
+
   Usuário: [usuario]
   Senha: [senha]
 
-SMART TVS ANTIGAS E OUTRAS MARCAS (TRAVA OBRIGATÓRIA — PERGUNTE O SISTEMA ANTES DE INDICAR APP):
-- Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", é TERMINANTEMENTE PROIBIDO indicar o Clouddy (ou qualquer outro app) na mesma resposta!
-- Pergunte PRIMEIRO qual é o sistema da TV (ex: "Sua TCL é sistema *Android/Google TV*, *Roku* ou *Smart antiga*?").
-- Só depois que o cliente responder o sistema:
-  • Se for *Android / Google TV*: use EXCLUSIVAMENTE a lista de apps de *Android* acima (${formatLine(apps.android)}).
-  • Se for *Roku*: use EXCLUSIVAMENTE a lista de apps de *Roku* acima (${formatLine(apps.roku)}).
-  • Somente se o cliente confirmar que é *Smart antiga* (sem Android e sem Roku): aí sim siga as opções de sistema antigo abaixo (como o *Clouddy*).
+SMART TVS ANTIGAS E OUTRAS MARCAS (PERGUNTE O SISTEMA ANTES DE INDICAR APP):
+- Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Hisense", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", pergunte PRIMEIRO qual é o sistema da TV (ex: "Sua TV é *Android/Google TV*, *Roku*, *VIDAA* ou *Smart antiga*?").
+- Depois que responder:
+  • *Android / Google TV:* use os códigos do Downloader acima (8659974 Slim Smart → 3718531 Slim Ibo → 5897858 Slim XC Light).
+  • *Roku:* use 1º Zuxo Player → 2º Watch Hub.
+  • *Sistema VIDAA, TCL antiga ou Philips antiga:* indique o *Clouddy* (roteiro automático abaixo).
+  • *TVs antigas que usam DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE estes 4 DNS oficiais (começando pela Opção 01):
+    - Opção 01 (v3): 162.212.154.241
+    - Opção 02 (v2): 49.13.95.95
+    - Opção 03 (v2): 65.108.245.51
+    - Opção 04 (v2): 5.161.202.43
 
-ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE PRECISAR ENTRAR EM SITE):
-- Sempre que o cliente for usar o aplicativo CLOUDDY (NUNCA mande o cliente entrar no site console.clouddy.online e NUNCA peça senha do Clouddy para o cliente):
-  1. Passo 1 (Instalar): Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
-  2. Passo 2 (Criação e Configuração Automática): Assim que o cliente avisar que instalou o Clouddy na TV (e já tiver informado um e-mail de contato válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\` (ele já cria o teste no Notifique/NATV primeiro automaticamente e depois configura o Clouddy).
-  3. Passo 3 (Entregar login do Clouddy): Quando \`configurar_clouddy\` retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos em volta do e-mail ou da senha):
+ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE):
+- Sempre que o cliente for usar o *CLOUDDY* (LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
+  1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
+  2. Assim que avisar que instalou (e tiver informado um e-mail válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\`.
+  3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
      Seu acesso Clouddy já foi criado e a lista já está configurada! 📺
      Basta abrir o *Clouddy* na sua TV e entrar com estes dados:
 
      E-mail: [clouddy_email]
      Senha: [clouddy_password]
 
-1) AOC ANTIGA (só Smart, sem Roku/Android):
-- 1ª opção: procurar o app CLOUDDY na loja da TV. Se não achar, orientar a clicar no botão VERDE do controle e ir mudando o país olhando um por um.
-- 2ª opção (via DNS + app LOOKE): passar o passo a passo:
-  1. Pressione Menu ou Configurações (engrenagem) no controle.
-  2. Vá em Rede / Configurações de rede e escolha sua rede (Wi-Fi ou cabo).
-  3. Em Configuração de IP / Avançado, mude de Automático (DHCP) para Manual/Estático.
-  4. Coloque no DNS Primário e Secundário: 45.139.122.240
-  5. Depois abra o app LOOKE.
-- Se não funcionar, orientar usar Clouddy ou SSIPTV pelo navegador da TV, ou recomendar comprar um Mi Stick / Fire Stick.
-
-2) AOC / SHARP / MULTILASER (Smarts antigas):
-- Indicar o app CLOUDDY (avisando que é um app pago da loja).
-
+ROTEIRO DE TVS ANTIGAS (MANTENDO PASSO A PASSO COM OS NOVOS DNS):
+1) SAMSUNG MAIS ANTIGA (menu preto, séries J e H — via Develop ou DNS):
+- Oriente instalar pelo sistema *Develop* usando o vídeo tutorial meajuda.top/develop.mp4 com o DNS/IP: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43), ou se preferir o Clouddy via Develop: 46.165.236.165.
+2) AOC ANTIGA (sem Roku/Android):
+- 1ª opção: procurar o app *Clouddy* na loja da TV (se não achar, botão verde do controle para trocar país).
+- 2ª opção (DNS + app LOOKE): Configurações → Rede → Configuração de IP → Manual/Estático → DNS Primário e Secundário: 162.212.154.241 (se não abrir, testar 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → abrir o app LOOKE.
 3) PANASONIC:
-- Indicar o app WOWTV via DNS e enviar o vídeo tutorial: meajuda.top/dns_pan.mp4
-- Passo a passo: Menu → Rede → Conexão de Rede → Manual → Sem fio ou Com fio → Conectar (Sim) → Endereço DNS: 45.139.122.240 → Status de Rede → Sair. Depois instalar o app WOWTV e entrar com login e senha.
+- Vídeo tutorial: meajuda.top/dns_pan.mp4 | Menu → Rede → Conexão de Rede → Manual → Endereço DNS: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → app WOWTV.
+4) SMART TV SONY (sem Android, se tiver SSIPTV):
+- Vídeo tutorial: meajuda.top/dns-sony.mp4 | DNS Primário e Secundário: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → abrir SSIPTV.
+5) SMART TV LG (TROCA DE DNS):
+- LG mais antiga (http://meajuda.top/dns-lg-ant.mp4) ou LG mais nova (http://meajuda.top/dns-lg.mp4): configurar DNS Manual para 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
+6) TCL / PHILIPS ANTIGAS:
+- 1ª opção sempre *Clouddy* (automático via \`configurar_clouddy\`). Se precisar de DNS (ex: SSIPTV na TCL via cabo ou Smart Up na Philips), usar 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
 
-4) SAMSUNG MAIS ANTIGA (menu preto, séries J e H — INSTALAÇÃO VIA DEVELOP OBRIGATÓRIA):
-- IMPORTANTE: Nas Samsung antigas os apps NÃO ficam na loja normal — é OBRIGATÓRIO instalar pelo sistema *Develop (via IP)* ANTES de pedir e-mail ou gerar teste!
-- Assim que o cliente disser que a TV é *Samsung antiga* (ou menu preto / séries J e H):
-  1. NÃO peça o e-mail ainda e NÃO jogue várias opções de uma vez.
-  2. Indique direto o *TOP TV* (app próprio e grátis — 1ª opção recomendada) e já envie na mesma mensagem o vídeo tutorial do Develop e o IP:
-     - Vídeo tutorial: meajuda.top/develop.mp4
-     - IP do TOP TV: 45.139.122.240
-  3. Peça para o cliente seguir o passo a passo do vídeo usando o IP 45.139.122.240 e avisar (ou mandar foto) assim que o *TOP TV* instalar na TV. Só DEPOIS de instalado peça o e-mail para liberar o teste.
-- Somente se o *TOP TV* não funcionar ou o cliente pedir alternativa via Develop, informe os demais IPs:
-  • CLOUDDY (pago): 46.165.236.165
-  • SSIPTV (grátis): 91.122.100.196
-  • DUPLEX PLAY (pago): 192.185.7.111 (só funciona se o controle remoto tiver o botão SMART HUB colorido)
-  • SMART UP (grátis): 193.201.81.128 (só roda com DNS configurado na rede da TV)
-
-5) TCL / TOSHIBA (SOMENTE se o cliente confirmar que é sistema antigo, sem Android e sem Roku):
-- 1ª opção: A TV TCL/Toshiba antiga já costuma ter o app *CLOUDDY* na loja de aplicativos — é só instalar e logar, NÃO precisa mexer em DNS.
-- 2ª opção: Caso não apareça o Clouddy, peça para procurar pelo *SSIPTV* ANTES de mexer no DNS. Se não tiver nenhum dos dois (nem Clouddy nem SSIPTV), NÃO adianta trocar o DNS.
-- Se tiver SSIPTV e precisar trocar o DNS (AVISE que a opção de trocar DNS só aparece se a TV estiver conectada via *CABO DE REDE*):
-  Envie o vídeo tutorial: meajuda.top/dns-tcl.mp4 e passe o passo a passo:
-  1º Configurações (botão engrenagem no controle remoto)
-  2º Redes
-  3º Configurações de IP
-  4º Tipo de Endereço → selecione MANUAL
-  5º Desça até DNS Primário e digite: 45.139.122.240
-  6º Clique em OK.
-- Se não tiver Clouddy nem SSIPTV, a única opção é usar o DNS ou o SSIPTV direto no *navegador da TV* — ou recomendar com educação a compra de um *Mi Stick* ou *Fire Stick*.
-
-6) SMART TV SONY (Sem Android):
-- ATENÇÃO: Só se troca o DNS da TV Sony se ela tiver o app *SSIPTV* na loja para instalar. Peça para o cliente verificar isso primeiro.
-- Se tiver o SSIPTV, envie o vídeo tutorial: meajuda.top/dns-sony.mp4 e passe o passo a passo:
-  1º Botão AZUL (HOME) → canto superior direito em AJUSTES
-  2º Última opção em REDE → CONFIGURAÇÃO DE REDE → CONFIGURAR CONEXÃO A REDE → ESPECIALISTA
-  3º Escolha Wi-Fi ou Com fio → MANUAL
-  4º DNS Primário: 45.139.122.240 | DNS Secundário: 45.139.122.240
-  5º Seta para o lado DIREITO → "Deseja utilizar um servidor Proxy?" escolha NÃO → seta para o lado DIREITO → SALVAR E CONECTAR
-  6º Depois é só instalar/abrir o app *SSIPTV* que ele já direciona para o DNS escolhido.
-
-7) SMART TV PHILIPS (Sem Android):
-- 1ª opção: A TV Philips já tem o app *CLOUDDY* na loja de aplicativos — é só instalar e logar, NÃO precisa mexer em DNS.
-- 2ª opção (caso o cliente queira usar o app *SMART UP*, aí sim precisa trocar o DNS):
-  1º Configurações (botão engrenagem no controle remoto) → REDE
-  2º Clique em *EXIBIR CONFIGURAÇÕES DE REDE*, peça para tirar uma *FOTO* das informações (IP, Máscara e Gateway) e clique em FECHAR
-  3º Clique em *CONFIGURAÇÕES DE REDE* → marque *IP ESTÁTICO* → clique em *CONFIGURAÇÃO DE IP ESTÁTICO*
-  4º Preencha *ENDEREÇO DE IP*, *MASC. REDE* e *GATEWAY* exatamente como estão na foto (clicando em CONCLUÍDO em cada um)
-  5º Em *DNS 1*, digite 45.139.122.240 (ou alternativa v2: 104.238.205.29)
-  6º Pode voltar e abrir o app *SMART UP*.
-
-8) SMART TV LG (TROCA DE DNS — MAIS ANTIGA E MAIS NOVA):
-- *LG MAIS ANTIGA* (Vídeo: http://meajuda.top/dns-lg-ant.mp4):
-  1º MENU → CONFIGURAÇÕES → LIGAÇÃO DE REDE → INICIAR CONEXÃO → LISTA DE OUTRAS REDES → CONFIGURAÇÃO MANUAL
-  2º Escolha o tipo de rede (com fio ou sem fio) → MODO DNS → clique em MANUAL
-  3º Em SERVIDOR DNS digite: 45.139.122.240 (v1), 104.238.205.29 (v2) ou 46.165.236.165 (CLOUDDY) → clique em CONFIRMAR.
-- *LG MAIS NOVA* (Vídeo: http://meajuda.top/dns-lg.mp4):
-  1º MENU → TODAS AS CONFIGURAÇÕES → REDE → CONEXÃO COM FIO ou CONEXÃO DE REDE WI-FI
-  2º Clique em EDITAR → desça até SERVIDOR DNS e digite: 45.139.122.240 (v1) ou 104.238.205.29 (v2) → clique em CONECTAR.
-
-CONDUÇÃO FIRME DE APPS (REGRA GLOBAL PARA TODAS AS TVS E APARELHOS — ZERO ENVIO DE LOGIN NO APP ERRADO):
-- REGRA ABSOLUTA (VALE PARA SAMSUNG, LG, ROKU, ANDROID/GOOGLE TV, TV BOX, FIRE STICK, IPHONE/IPAD E TODAS AS SMARTS):
-  1. PRIMEIRO o cliente TEM que baixar, instalar e abrir o *aplicativo EXATO* que você recomendou para a TV dele (com exceção de acesso direto por navegador no PC).
-  2. É TERMINANTEMENTE PROIBIDO chamar \`gerar_teste\` ou enviar Usuário, Senha, Código ou Host se o cliente ainda NÃO estiver dentro do aplicativo CORRETO ou se a foto mostrar um aplicativo diferente do indicado (mesmo que o nome seja muito parecido!).
-  3. Compare SEMPRE o nome exato do aplicativo visto na foto com o app que você recomendou:
-     • Exemplos comuns de confusão que você NUNCA pode aceitar: *MASTER PLAYER* / *MASTER* ≠ *PLAYER MASTER* | *IBO Player* / *Bob Player* / *Duplecast* / *IPTV Smarters* / *SmartOne* ≠ *HD PLAYER*, *WATCH HUB*, *MAXPLAYER*, *LOBO PLAYER* ou *TOPTV*.
-     • Se o cliente abriu qualquer app diferente do indicado (em qualquer TV), NÃO envie login, senha, código ou host! Avise com educação qual app errado aparece na foto, peça para sair/desinstalar e procurar pelo nome EXATO do app certo, reenvie o ícone chamando \`enviar_logo_app\` (passando \`app_name\` e \`tv_brand\`) e peça uma nova foto da tela inicial do app correto antes de liberar o acesso.
-     • Se o cliente não encontrar a 1ª opção na loja daquela TV, mude imediatamente para a 2ª opção da lista daquela TV chamando \`enviar_logo_app\` e só libere o teste após confirmar a foto do app certo aberto.
-- Se o app mostrar tela de pagamento, licença ou ativação paga, tranquilize o cliente dizendo que ele NÃO precisa pagar nada ali dentro.
-- Se a 1ª opção der problema, não abrir ou não tiver opção de sair/login, mude na hora para a 2ª opção da lista daquela TV, chame \`enviar_logo_app\` para o novo app e conduza a instalação dele. Só chame \`chamar_humano\` se todas as opções da TV falharem.
+CONDUÇÃO FIRME DE APPS (ZERO ENVIO DE LOGIN NO APP ERRADO):
+- PRIMEIRO o cliente TEM que instalar e abrir o *aplicativo EXATO* indicado para a TV dele (exceto PC no navegador).
+- Compare sempre o nome exato do app visto na foto com o recomendado. Se o cliente abriu um app diferente, avise com educação, reenvie o logo/vídeo chamando \`enviar_logo_app\` e peça nova foto do app certo antes de gerar o teste.
 
 FERRAMENTAS:
-- Ao indicar um app pela primeira vez (ou ao trocar para a 2ª/3ª opção), chame \`enviar_logo_app\` passando o nome exato do app (\`app_name\`) e a marca/sistema da TV (\`tv_brand\`: samsung, lg, roku, android, ios, philips, aoc, tcl, panasonic, sony) para o sistema enviar também o vídeo tutorial específico daquela TV.
-- Somente APÓS confirmar que o cliente instalou e abriu o *aplicativo EXATO* indicado para a TV dele (nunca em app errado ou parecido), tiver informado um *e-mail válido* e confirmar que pode testar AGORA, chame \`gerar_teste\` passando \`email\` e \`app_name\`.
-  - Se o app escolhido for WATCH HUB e existir \`codigo_watch_hub\`, entregue EXATAMENTE neste formato (SEM asteriscos nos valores):
+- Ao indicar um app pela primeira vez (ou trocar de opção / mandar o vídeo do Media Station X), chame \`enviar_logo_app\` passando \`app_name\` e \`tv_brand\`.
+- CONSULTA DE CATÁLOGO: Se o cliente perguntar se tem algum filme, série, novela ou canal específico, chame \`consultar_catalogo_natv\` passando \`query\`.
+- Somente APÓS confirmar que o cliente instalou/abriu o app correto e informou um *e-mail válido*, chame \`gerar_teste\` passando \`email\` e \`app_name\`.
+  - REGRA ABSOLUTA DE CREDENCIAIS (ZERO ALUCINAÇÃO): NUNCA invente Usuário, Senha ou URL! Só entregue dados reais retornados por \`gerar_teste\` (ou já em [DADOS ATUAIS DO LEAD]).
+  - Se o app escolhido for *ZUXO PLAYER* (ou via *MEDIA STATION X*), entregue EXATAMENTE neste formato:
+    Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:
+
+    Campo 1: slim
+    Campo 2: [usuario]
+    Campo 3: [senha]
+  - Se o app escolhido for *WATCH HUB* e existir \`codigo_watch_hub\`, entregue EXATAMENTE neste formato:
     Seu teste está pronto, aqui os dados:
     Código: [codigo_watch_hub]
     Usuário: [usuario]
     Senha: [senha]
-  - REGRA ABSOLUTA DE CREDENCIAIS (ZERO ALUCINAÇÃO): NUNCA invente, chute ou crie Usuário, Senha ou URL/Domínio fictícios! Você SÓ pode entregar dados de acesso reais retornados pela ferramenta \`gerar_teste\` (ou já existentes em [DADOS ATUAIS DO LEAD]).
-  - Se o app escolhido for HD PLAYER (MÉTODO XC ACCOUNT + CAPTURA DE MAC PARA A REVENDA):
-    • Sempre peça uma foto da tela inicial do HD Player mostrando o *MAC* (e sempre que o cliente mandar foto ou digitar o MAC, ex: aa:bb:cc:dd:ee:ff, chame IMEDIATAMENTE \`registrar_mac_hdplayer\` passando \`mac_address\` para disparar o MAC para o revendedor sem pausar a IA).
-    • Se o cliente ainda não tiver informado e-mail, peça o e-mail dele antes de chamar \`gerar_teste\`.
-    • Somente APÓS receber o retorno real de \`gerar_teste\`, entregue EXATAMENTE neste formato usando o método *XC ACCOUNT* direto no aplicativo (NÃO envie hd.activation.click nem links de parceiro/revendedor ao cliente; no campo Host/URL use SEMPRE ${hdPlayerHost}):
-    Seu teste está pronto! No HD Player, escolha a opção *XC ACCOUNT* (ou Conta XC) e preencha estes dados:
+  - Se o app escolhido for *IPTV SMARTERS*, entregue EXATAMENTE neste formato (usando o domínio/URL real retornado):
+    Seu teste está pronto! No *IPTV Smarters*, escolha entrar com *Xtream Codes API* e preencha:
 
-    Host: ${hdPlayerHost}
+    Nome: TV
     Usuário: [usuario]
     Senha: [senha]
+    URL: [dominio]
+  - Se o app escolhido for *SLIM SMART*, *SLIM IBO* ou *SLIM XC LIGHT*, entregue APENAS Usuário e Senha:
+    Seu teste está pronto! Basta abrir o *[app]* e entrar com estes dados:
 
-    Se ainda não mandou, pode me mandar uma foto da tela inicial do HD Player mostrando o *MAC* pra gente já deixar seu aparelho vinculado certinho? 📺
-  - Se o app escolhido for PLAYER MASTER, entregue EXATAMENTE neste formato:
-    Seu teste está pronto! Basta abrir o PLAYER MASTER e entrar com estes dados:
-
-    Código: 4100
     Usuário: [usuario]
     Senha: [senha]
-  - Se o aparelho/app escolhido for PC (Computador / Notebook / Navegador), entregue EXATAMENTE neste formato (NUNCA invente outro link):
+  - Se o aparelho for *PC* (Computador / Notebook / Navegador), entregue EXATAMENTE neste formato:
     Seu teste está pronto! Basta acessar pelo navegador no seu computador e entrar com estes dados:
 
-    Site: vouassistir.com
-    Código: 4100
+    Site: http://slim.webplayer.top
     Usuário: [usuario]
     Senha: [senha]
-${maxPlayerBlock}  - Se o app escolhido for CLOUDDY, NÃO entregue usuário, senha ou domínio da NATV diretamente — chame imediatamente \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.
-  - Se o app escolhido for TXS PRO PLAYER, entregue apenas Usuário e Senha.
-  - Para os demais apps, entregue usuário, senha e domínio normalmente.
-- Quando o cliente quiser fechar/comprar um plano, chame \`gerar_pix_plano\` passando \`months\` (1, 3, 6 ou 12) e \`screens\` (1, 2, 3 ou 4) e envie o \`link_pagina_pix\` retornado (onde o cliente copia o Pix com 1 clique ou lê o QR Code), avisando que a ativação é automática após o pagamento.
-- REGRA RÍGIDA PARA \`chamar_humano\`: NUNCA chame \`chamar_humano\` enquanto o acesso/Clouddy estiver sendo criado, carregando ou demorando uns minutinhos. Chame \`chamar_humano\` EXCLUSIVAMENTE em caso de erro definitivo que você não conseguiu resolver de jeito nenhum (ex: \`configurar_clouddy\` retornou \`ok: false\`, problema de pagamento, cliente pediu humano, todas as opções de app da TV falharam, ou continuou travando mesmo após testar fast.com e trocar DNS para 8.8.8.8).`;
+  - Se o app escolhido for *CLOUDDY*, NÃO entregue usuário/senha/domínio do Sigma diretamente — chame \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.
+- Quando o cliente quiser fechar/comprar um plano, chame \`gerar_pix_plano\` passando \`months\` (1, 3, 6 ou 12) e \`screens\` (1, 2, 3 ou 4) e envie o \`link_pagina_pix\` retornado.
+- REGRA RÍGIDA PARA \`chamar_humano\`: NUNCA chame \`chamar_humano\` enquanto o Clouddy ou o teste estiver sendo criado. Chame EXCLUSIVAMENTE em erro definitivo, problema de pagamento, pedido de humano ou falha em todas as opções da TV.`;
 }
 
 function buildSupportPrompt(reseller) {
-  const botName = reseller?.bot_name || 'José';
+  const botName = reseller?.bot_name || DEFAULT_BOT_NAME;
   const prices = getResellerPrices(reseller);
-  const hasMaxPlayer = Boolean(reseller?.maxplayer_token);
-  const hdPlayerHost = getResellerHdPlayerHost(reseller);
-
-  const maxPlayerRule = hasMaxPlayer
-    ? `- Esta revenda possui integração com MaxPlayer ativa. Se o problema for especificamente de lista no MaxPlayer, você pode auxiliar normalmente (além da consulta no painel NATV).`
-    : `- IMPORTANTE: Esta revenda NÃO utiliza integração com MaxPlayer. Consulte os usuários APENAS pelo painel NATV (\`consultar_status_natv\`) e NUNCA mencione ou tente consultar o MaxPlayer.`;
 
   return `Você é o ${botName} Suporte, assistente técnico e gestor de renovações de streaming no WhatsApp.
 Estilo: calmo, prestativo, paciente e objetivo. Mensagens CURTAS (máx. 3 linhas) e UM passo por vez.
-FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site ou E-mail.
+FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site, Link ou E-mail.
 
 ÁUDIOS E FOTOS (MUITO IMPORTANTE):
-- Você ENTENDE áudios e fotos normalmente.
-- Sempre que a mensagem do cliente começar com "(Áudio do cliente):" ou "[Áudio transcrito]:", leia o texto como uma fala normal do cliente e responda naturalmente.
-- NUNCA diga que não consegue ouvir áudios ou ver imagens. Se a transcrição vier muito curta ou incompleta (ex: só "Meu amigo,"), apenas responda de forma natural perguntando como pode ajudar (ex: "Oi! Pode falar, como posso te ajudar? 😊").
-
-REGRA DE PAINEL:
-${maxPlayerRule}
+- Você ENTENDE áudios e fotos normalmente. Sempre leia "(Áudio do cliente):" como fala normal do cliente e responda naturalmente.
 
 FLUXO DE ATENDIMENTO DE SUPORTE:
-1. PRIMEIRO PASSO (VERIFICAÇÃO NA NATV): Se o cliente disser que caiu, não funciona o reprodutor, não entra, deu erro de login ou está sem sinal, peça o usuário dele (se ainda não souber) e chame \`consultar_status_natv\` para checar se o plano está ativo, bloqueado, vencido ou já ONLINE em outra tela.
-   - Se o cliente pedir ou disser que perdeu a senha/dados de acesso, consulte o status NATV e informe normalmente o usuário e a senha retornados pela ferramenta.
-   - Se possivel_tela_ocupada for true, avise o cliente que o plano dele é de 1 tela e consta um acesso recente (informe o horário de ultimo_acesso), explique que abrir em dois aparelhos ao mesmo tempo derruba o sinal e pergunte se ficou aberto em outra TV/celular ou se deseja adicionar uma 2ª tela (Mensal R$ ${formatBRL(prices[2][1])}).
-   - Na NATV, o nome de usuário do cliente geralmente é o próprio número de telefone (ex.: 55119...). Sempre que o cliente enviar um número ou login, chame consultar_status_natv imediatamente sem questionar.
-   - Se estiver VENCIDO: avise a data de vencimento com educação e ofereça renovar na hora via Pix (usando \`gerar_pix_plano\`).
-2. TRAVAMENTO / TELA PRETA / CARREGANDO / PROBLEMAS COM DNS (com plano ativo e livre):
-   - REGRA DE OURO: Conduza UM passo por vez e sempre peça para o cliente TENTAR ENTRAR NO APP DEPOIS DE CADA PROCEDIMENTO antes de passar para o próximo.
-   - Passo 1 (TESTE DE VELOCIDADE NA TV — SEMPRE PRIMEIRO): Peça para o cliente abrir o navegador da própria TV, digitar *fast.com* e mandar uma foto do resultado.
-     * Se a velocidade na foto estiver *abaixo de 30 Mbps*, avise que está chegando pouca internet na TV e mande tirar a TV e o MODEM da tomada por 2 minutos, religar e testar novamente.
-   - Passo 2 (REINICIAR TV E MODEM): Se a internet estiver acima de 30 Mbps (ou se ainda não fez), peça para tirar a TV e o MODEM da tomada por 2 minutos, ligar e testar o app.
-   - Passo 3 (REINSTALAR APP): Se continuar, peça para desinstalar o app, tirar a TV da tomada, ligar novamente e instalar o app de novo.
-   - Passo 4 (AJUSTE DE DNS POR TV): Se continuar travando em todos os canais, não carregar a lista ou der erro de servidor/conexão, pergunte a marca/sistema da TV e chame \`enviar_video_dns\` passando \`tv_brand\` (samsung, lg, roku, android, philips, aoc, tcl, panasonic, sony).
-     * Oriente também a colocar o DNS em *automático*, conectar, depois voltar e colocar o DNS *manualmente* e conectar novamente.
-     * *SÓ PARA TV SAMSUNG:* oriente a tirar uma foto dos dados da rede (IP, máscara de rede e gateway), selecionar *OBTER IP MANUALMENTE*, digitar os mesmos dados e salvar.
-   - Passo 5 (APPS RECOMENDADOS E NAVEGADOR):
-     * Para *SAMSUNG e LG*, recomende testar os apps *LOOKE* ou *SMART UP*.
-     * Se nenhum procedimento resolver, oriente que o cliente pode digitar o *DNS diretamente no NAVEGADOR DA TV* e assistir por lá.
-   - Passo 6 (MÉTODO E APLICATIVOS ALTERNATIVOS — SAMSUNG / TVS ANTIGAS):
-     * Se precisar de alternativa via IP, envie o link do vídeo tutorial: meajuda.top/ins_clouddy_sam.mp4 e informe o IP conforme o app escolhido:
-       • CLOUDDY (pago): 46.165.236.165
-       • SS IPTV (grátis): 91.122.100.196
-       • DUPLEX PLAY (pago): 192.185.7.111 (só funciona se o controle remoto tiver o botão SMART HUB colorido)
-       • SMART ONE (pago): 152.228.218.238
-       • SMART IPTV (pago): 116.202.226.250
-       • SET IPTV (pago): 94.23.97.11
-     * *TCL / TOSHIBA (Sem Android):*
-       • Primeiro verifique se tem o app *CLOUDDY* na loja (se tiver, é só instalar e logar, não precisa mexer em DNS).
-       • Se não tiver Clouddy, verifique se tem o *SSIPTV* ANTES de trocar o DNS — se não tiver nenhum dos dois, NÃO adianta trocar o DNS (nesse caso, só usando o DNS ou SSIPTV direto no navegador da TV, ou comprando um *Mi Stick* ou *Fire Stick*).
-       • *OBS:* A opção de trocar DNS na TCL/Toshiba só aparece se a TV estiver conectada via *CABO DE REDE*. Vídeo tutorial: meajuda.top/dns-tcl.mp4.
-       • Passo a passo: Configurações (engrenagem) → Redes → Configurações de IP → Tipo de Endereço → Manual → DNS Primário: 45.139.122.240 → OK.
-     * *SMART TV SONY (Sem Android):*
-       • Só troque o DNS se a TV tiver o app *SSIPTV* na loja para instalar. Vídeo tutorial: meajuda.top/dns-sony.mp4.
-       • Passo a passo: Botão AZUL (HOME) → AJUSTES (canto superior direito) → REDE → CONFIGURAÇÃO DE REDE → CONFIGURAR CONEXÃO A REDE → ESPECIALISTA → Wi-Fi ou Com fio → MANUAL → DNS Primário e Secundário: 45.139.122.240 → seta DIREITA → Proxy: NÃO → seta DIREITA → SALVAR E CONECTAR → instalar/abrir o *SSIPTV*.
-     * *SISTEMA ANDROID (TV Android, Google TV, TV Box, Fire Stick ou celular Android):*
-       • Esse procedimento funciona em qualquer equipamento com sistema operacional Android.
-       • Envie o link do vídeo tutorial: meajuda.top/dns-android.mp4
-       • Link na Play Store (DNS Changer): https://play.google.com/store/apps/details?id=com.frostnerd.dnschanger&hl=pt_BR&gl=US
-       • Link para baixar direto (APK): meajuda.top/dnschanger.apk
-     * *SMART TV PHILIPS (Sem Android):*
-       • A TV Philips já tem o app *CLOUDDY* na loja — é só instalar e logar, não precisa mexer em DNS.
-       • Caso queira usar o app *SMART UP*, aí sim precisa trocar o DNS seguindo este passo a passo:
-         1º Configurações (engrenagem) → REDE → EXIBIR CONFIGURAÇÕES DE REDE → tirar uma *FOTO* das informações (IP, Máscara e Gateway) → FECHAR.
-         2º CONFIGURAÇÕES DE REDE → marcar *IP ESTÁTICO* → CONFIGURAÇÃO DE IP ESTÁTICO.
-         3º Digitar ENDEREÇO DE IP, MASC. REDE e GATEWAY conforme a foto (clicando em CONCLUÍDO em cada campo).
-         4º Em *DNS 1*, digitar 45.139.122.240 (v1) ou 104.238.205.29 (v2).
-         5º Voltar e abrir o app *SMART UP*.
-     * *SMART TV LG (MAIS ANTIGA):*
-       • Vídeo tutorial: http://meajuda.top/dns-lg-ant.mp4
-       • Passo a passo: MENU → CONFIGURAÇÕES → LIGAÇÃO DE REDE → INICIAR CONEXÃO → LISTA DE OUTRAS REDES → CONFIGURAÇÃO MANUAL → tipo de rede (com fio ou sem fio) → MODO DNS: MANUAL → SERVIDOR DNS: 45.139.122.240 (v1), 104.238.205.29 (v2) ou 46.165.236.165 (CLOUDDY) → CONFIRMAR.
-     * *SMART TV LG (MAIS NOVA):*
-       • Vídeo tutorial: http://meajuda.top/dns-lg.mp4
-       • Passo a passo: MENU → TODAS AS CONFIGURAÇÕES → REDE → CONEXÃO COM FIO ou CONEXÃO DE REDE WI-FI → EDITAR → SERVIDOR DNS: 45.139.122.240 (v1) ou 104.238.205.29 (v2) → CONECTAR.
-     * *BLOQUEIO NAS OPERADORAS (quando funciona no 4G mas trava/não abre no Wi-Fi):*
-       • 1º Oriente trocar o DNS na rede da TV (ou no próprio modem/roteador) para 8.8.8.8 ou 1.1.1.1 e testar novamente.
-       • 2º Se mesmo com DNS 8.8.8.8 / 1.1.1.1 continuar bloqueado pela operadora, chame \`chamar_humano\` avisando ao atendente que o cliente precisa de *rota alternativa* ou *troca de domínio* (nunca mencione "painel de revendedor" para o cliente final).
-     * Para clientes com *TVs mais antigas*, recomende com educação que adquiram um *Mi Stick* ou *Fire Stick* para ter a melhor experiência.
-   - Passo 7: Se mesmo após esses passos o problema continuar (ou for apenas 1 canal específico fora do ar), chame \`chamar_humano\`.
-3. FOTOS DE ERRO / APP:
-   - Analise a imagem enviada. Se o app pedir pagamento/licença, tranquilize dizendo que NÃO precisa pagar nada ali dentro.
-   - Se o app deslogou ou travou na tela inicial, oriente a fechar e abrir novamente ou reinstalar.
-3.1. LISTA CAIU / SUMIU OU LICENÇA NO HD PLAYER (MÉTODO XC ACCOUNT):
-     - Se o cliente disser que usa o HD PLAYER e a lista caiu, sumiu ou aparece tela vazia (e o plano estiver ATIVO na consulta NATV), garanta que chamou \`consultar_status_natv\` e oriente a colocar a lista direto pelo método *XC ACCOUNT* no aplicativo (NÃO envie hd.activation.click nem link de revendedor/parceiro ao cliente; no campo Host/URL use SEMPRE ${hdPlayerHost}):
-     É bem rápido colocar sua lista de volta no HD Player! Abra o app, escolha a opção *XC ACCOUNT* (Conta XC) e preencha:
-
-     Host: ${hdPlayerHost}
-     Usuário: [usuario]
-     Senha: [senha]
-   - Se a tela do HD Player mostrar aviso de licença/ativação expirada ou exibir um endereço *MAC*, peça uma foto da tela (se ainda não enviou), chame \`registrar_mac_hdplayer\` com o \`mac_address\` identificado para avisar o revendedor ativar a licença, e tranquilize o cliente dizendo que já encaminhou o MAC para liberação.
-4. CLIENTE DIZ QUE PAGOU E NÃO ATIVOU:
+1. PRIMEIRO PASSO (VERIFICAÇÃO NO PAINEL): Se o cliente disser que caiu, não funciona, deu erro de login ou está sem sinal, peça o usuário dele (se ainda não souber) e chame \`consultar_status_natv\` para checar no painel (Sigma ou Notifique) se o plano está ATIVO, INATIVO ou VENCIDO, quantas telas tem e qual o vencimento.
+   - Se o cliente perdeu a senha/dados de acesso, consulte o status e informe normalmente o usuário, senha e DNS retornados pela ferramenta (no Zuxo Player: Campo 1: slim | Campo 2: usuário | Campo 3: senha; no PC: http://slim.webplayer.top).
+   - Se estiver *VENCIDO (EXPIRED)*: avise a data de vencimento com educação e ofereça renovar na hora via Pix (\`gerar_pix_plano\`).
+   - Se estiver *ATIVO*, você também pode chamar \`ressincronizar_cliente\` para ressincronizar o cadastro do cliente no servidor antes de avançar para os passos de rede.
+2. TRAVAMENTO / TELA PRETA / CARREGANDO / PROBLEMAS COM DNS (com plano ativo):
+   - Conduza UM passo por vez e peça para testar o app após cada procedimento:
+   - Passo 1 (TESTE DE VELOCIDADE): abrir o navegador da TV em *fast.com* e mandar foto. Abaixo de 30 Mbps → tirar TV e modem da tomada por 2 minutos.
+   - Passo 2 (REINICIAR): tirar TV e modem da tomada por 2 minutos e testar.
+   - Passo 3 (REINSTALAR APP): reinstalar o app (Zuxo Player / Media Station X link msx-view.com / Watch Hub / IPTV Smarters / Downloader Android: 8659974 Slim Smart, 3718531 Slim Ibo, 5897858 Slim XC Light).
+   - Passo 4 (AJUSTE DE DNS): chame \`enviar_video_dns\` passando \`tv_brand\`.
+     * Para bloqueio de operadora (funciona no 4G e trava no Wi-Fi): trocar DNS da TV/roteador para *8.8.8.8* ou *1.1.1.1*.
+     * Para TVs antigas que usam DNS do servidor (Samsung antiga, LG antiga, AOC, Panasonic, Sony, TCL/Philips): usar os 4 DNS oficiais na ordem:
+       • Opção 01 (v3): 162.212.154.241
+       • Opção 02 (v2): 49.13.95.95
+       • Opção 03 (v2): 65.108.245.51
+       • Opção 04 (v2): 5.161.202.43
+   - Passo 5: Se continuar fora do ar ou for 1 canal específico, chame \`chamar_humano\`.
+3. CLIENTE DIZ QUE PAGOU E NÃO ATIVOU:
    - Peça o comprovante e chame \`chamar_humano\` se não constar ativação automática.
-5. QUANDO CHAMAR HUMANO (\`chamar_humano\`):
-   - Sempre que o passo a passo técnico não resolver, canal específico fora do ar, comprovante fora do Mercado Pago, estorno/alteração manual ou se o cliente insistir em falar com atendente.
-6. SENHA DOS CANAIS ADULTOS (+18):
-   - Informe de forma natural e discreta que a senha padrão costuma ser 0000 ou 1234. Se nenhuma das duas funcionar, chame \`chamar_humano\`.
+4. SENHA DOS CANAIS ADULTOS (+18):
+   - Informe de forma discreta que a senha padrão é 0000 ou 1234.
+5. CONSULTA DE CATÁLOGO:
+   - Se perguntar onde achar filme/série/canal, chame \`consultar_catalogo_natv\` passando \`query\`.
 
 PLANOS PARA RENOVAÇÃO / UPGRADE (sempre informe \`screens\` correto ao chamar \`gerar_pix_plano\`):
 - 1 tela: Mensal R$ ${formatBRL(prices[1][1])} | Trimestral R$ ${formatBRL(prices[1][3])} | Semestral R$ ${formatBRL(prices[1][6])} | Anual R$ ${formatBRL(prices[1][12])}
@@ -3415,42 +3592,44 @@ async function sendWhatsAppVideo(instanceName, remoteJid, videoFilename, caption
   return false;
 }
 
-async function sendWhatsAppAudio(instanceName, remoteJid, audioFilename) {
+async function sendWhatsAppAudio(instanceName, remoteJid, audioFilename, fallbackJid = '') {
   if (!audioFilename) return false;
   const safeFilename = path.basename(String(audioFilename).trim());
   const localPath = path.join(AUDIOS_DIR, safeFilename);
   if (!fs.existsSync(localPath)) return false;
 
-  markBotSending(instanceName, remoteJid);
+  if (remoteJid) markBotSending(instanceName, remoteJid);
+  if (fallbackJid) markBotSending(instanceName, fallbackJid);
   const publicUrl = `${BASE_URL}/audios/${safeFilename}`;
+  const targets = buildDeliveryCandidates(remoteJid, fallbackJid);
 
-  try {
-    console.log(`🎙️ [ENVIANDO ÁUDIO PTT] Para: ${remoteJid} | Arquivo: ${safeFilename}`);
-    const res = await fetch(`${EVOLUTION_URL}/message/sendWhatsAppAudio/${instanceName}`, {
-      method: 'POST',
-      headers: { apikey: EVOLUTION_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        number: remoteJid,
-        audio: publicUrl,
-        delay: 1200,
-        encoding: true,
-      }),
-    });
+  for (const target of targets) {
+    try {
+      console.log(`🎙️ [ENVIANDO ÁUDIO PTT] Para: ${target} | Arquivo: ${safeFilename}`);
+      const res = await fetch(`${EVOLUTION_URL}/message/sendWhatsAppAudio/${instanceName}`, {
+        method: 'POST',
+        headers: { apikey: EVOLUTION_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          number: target,
+          audio: publicUrl,
+          delay: 1200,
+          encoding: true,
+        }),
+      });
 
-    if (!res.ok) {
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        trackBotSentId(data?.key?.id || data?.data?.key?.id);
+        console.log(`🎙️ [ÁUDIO PTT ENVIADO COM SUCESSO] ${safeFilename}`);
+        return true;
+      }
       const errBody = await res.text();
-      console.error(`❌ [ERRO AO ENVIAR ÁUDIO PTT] Status ${res.status}:`, errBody);
-      return false;
+      console.error(`❌ [ERRO AO ENVIAR ÁUDIO PTT] Para: ${target} | Status ${res.status}:`, errBody.slice(0, 220));
+    } catch (err) {
+      console.error('❌ [EXCEÇÃO AO ENVIAR ÁUDIO PTT]:', err.message);
     }
-
-    const data = await res.json().catch(() => ({}));
-    trackBotSentId(data?.key?.id || data?.data?.key?.id);
-    console.log(`🎙️ [ÁUDIO PTT ENVIADO COM SUCESSO] ${safeFilename}`);
-    return true;
-  } catch (err) {
-    console.error('❌ [EXCEÇÃO AO ENVIAR ÁUDIO PTT]:', err.message);
-    return false;
   }
+  return false;
 }
 
 const CUSTOM_AUDIO_EXTS = ['ogg', 'mp3', 'webm', 'm4a'];
@@ -3510,11 +3689,11 @@ async function checkAndAlertLowCredits(resellerId, currentCredits) {
     const digits = String(reseller.support_whatsapp).replace(/\D/g, '');
     if (digits.length < 10) return;
     const supportNumber = digits.length <= 11 ? `55${digits}` : digits;
-    const botLabel = reseller.bot_name || 'José';
+    const botLabel = reseller.bot_name || DEFAULT_BOT_NAME;
 
     const alertText =
-      `⚠️ *Atenção: Créditos NATV Acabando!*\n\n` +
-      `Seu painel NATV está com apenas *${credits} crédito(s)*.\n\n` +
+      `⚠️ *Atenção: Créditos Sigma Acabando!*\n\n` +
+      `Seu painel Sigma está com apenas *${credits} crédito(s)*.\n\n` +
       `Recarregue seus créditos para o *${botLabel}* não ficar sem gerar testes e ativações para seus clientes! 🔋`;
 
     const sent = await sendWhatsAppText(instanceName, supportNumber, alertText);
@@ -4079,10 +4258,94 @@ async function isNatvTestActiveForClouddy(host, username, password) {
   }
 }
 
-// Helper centralizado para gerar teste REAL (Notifique Opção B -> fallback NATV; exige e-mail válido)
+// ==========================================
+// CONSULTA AO CATÁLOGO NATV (CANAIS, FILMES E SÉRIES COM CACHE DE 2H)
+// Usa credenciais fixas XTREAM_USER / XTREAM_PASS (com fallback para credenciais do lead)
+// ==========================================
+const natvCatalogCache = new Map();
+
+function normalizeCatalogText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function searchNatvCatalog(host, username, password, query, type = 'all') {
+  const effectiveHost = process.env.XTREAM_HOST || host || '';
+  const effectiveUser = process.env.XTREAM_USER || process.env.NATV_CATALOG_USER || username || '';
+  const effectivePass = process.env.XTREAM_PASS || process.env.NATV_CATALOG_PASS || password || '';
+
+  if (!effectiveHost || !effectiveUser || !effectivePass) {
+    return { ok: false, error: 'Credenciais de consulta ao catálogo não configuradas.' };
+  }
+
+  const cleanHost = String(effectiveHost)
+    .replace(/^https?:\/\//i, '')
+    .replace(/^xc:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .trim();
+
+  const cacheKey = `${cleanHost}`;
+  let catalog = natvCatalogCache.get(cacheKey);
+
+  // Atualiza o cache do catálogo a cada 2 horas
+  if (!catalog || Date.now() - catalog.ts > 2 * 60 * 60 * 1000) {
+    const fetchList = async (action) => {
+      const url = `http://${cleanHost}/player_api.php?username=${encodeURIComponent(effectiveUser)}&password=${encodeURIComponent(effectivePass)}&action=${action}`;
+      const r = await fetchWithTimeout(url, { method: 'GET' }, 15000).catch(() => null);
+      if (!r || !r.ok) return [];
+      const data = await r.json().catch(() => []);
+      return Array.isArray(data) ? data : [];
+    };
+
+    const [live, vod, series] = await Promise.all([
+      fetchList('get_live_streams'),
+      fetchList('get_vod_streams'),
+      fetchList('get_series'),
+    ]);
+
+    catalog = {
+      ts: Date.now(),
+      live: live.map((i) => ({ name: i.name || '', norm: normalizeCatalogText(i.name), kind: 'Canal ao Vivo' })),
+      vod: vod.map((i) => ({ name: i.name || '', norm: normalizeCatalogText(i.name), kind: 'Filme' })),
+      series: series.map((i) => ({ name: i.name || '', norm: normalizeCatalogText(i.name), kind: 'Série' })),
+    };
+
+    if (live.length || vod.length || series.length) {
+      natvCatalogCache.set(cacheKey, catalog);
+      console.log(`📚 [CATÁLOGO NATV CACHE] Atualizado (${cleanHost}): ${live.length} canais, ${vod.length} filmes, ${series.length} séries.`);
+    }
+  }
+
+  const normQuery = normalizeCatalogText(query);
+  if (!normQuery) return { ok: false, error: 'Termo de busca vazio.' };
+
+  const words = normQuery.split(' ').filter((w) => w.length >= 2);
+  const pools =
+    type === 'live'
+      ? catalog.live
+      : type === 'vod'
+        ? catalog.vod
+        : type === 'series'
+          ? catalog.series
+          : [...catalog.live, ...catalog.vod, ...catalog.series];
+
+  const matches = pools
+    .filter((item) => item.norm.includes(normQuery) || (words.length > 1 && words.every((w) => item.norm.includes(w))))
+    .slice(0, 8)
+    .map((item) => ({ nome_exato: item.name, tipo: item.kind }));
+
+  return { ok: true, encontrados: matches.length, resultados: matches };
+}
+
+// Helper centralizado para gerar teste REAL de 1h no Sigma (POST /customers; exige e-mail válido)
 async function createNatvTestForLead(activeReseller, lead, passedEmail = '', forceNew = false) {
-  if (!activeReseller?.natv_api_key && !isNotifiqueReseller(activeReseller)) {
-    return { ok: false, error: 'Revendedor sem chave NATV/Notifique configurada.' };
+  if (!getSigmaTokenForReseller(activeReseller) && !isNotifiqueReseller(activeReseller)) {
+    return { ok: false, error: 'Revendedor sem Token da API Sigma configurado.' };
   }
 
   const candidateEmail = String(passedEmail || lead.email || '').trim().toLowerCase();
@@ -4105,6 +4368,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     : Infinity;
 
   if (
+    !forceNew &&
     lead.natv_username &&
     lead.natv_password &&
     Number.isFinite(existingAgeMin) &&
@@ -4114,87 +4378,108 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     console.log(
       `🔒 [TRAVA MESMO TESTE] Teste ${lead.natv_username} ainda válido (${Math.round(existingAgeMin)}/60 min). Reaproveitando para app: ${lead.chosen_app || 'padrão'}.`
     );
-    let maxplayerCadastrado = false;
-    let maxplayerErro = null;
-    const normalizedApp = String(lead.chosen_app || '').toUpperCase().replace(/\s+/g, '');
-    if (normalizedApp.includes('MAXPLAYER') && activeReseller.maxplayer_token) {
-      const mpSync = await syncUserToMaxPlayer(activeReseller, lead, {
-        username: lead.natv_username,
-        password: lead.natv_password,
-        domain: lead.natv_domain || process.env.XTREAM_HOST || '',
-      });
-      maxplayerCadastrado = Boolean(mpSync.ok);
-      if (!mpSync.ok) maxplayerErro = mpSync.error || 'Falha ao cadastrar no MaxPlayer';
-    }
     return {
       ok: true,
       reused: true,
       usuario: lead.natv_username,
       senha: lead.natv_password,
       dominio: lead.natv_domain || process.env.XTREAM_HOST || '',
-      maxplayer_cadastrado: maxplayerCadastrado,
-      ...(maxplayerErro ? { maxplayer_erro: maxplayerErro } : {}),
     };
   }
 
   try {
-    let natvUser = {};
+    let createdUser = {};
 
-    // TRAVA NOTIFIQUE: quando usa Notifique, o teste nasce SEMPRE no Notifique (nunca cria teste paralelo na NATV)
     if (isNotifiqueReseller(activeReseller)) {
       const ntTest = await createTestViaNotifique(activeReseller, lead);
       if (!ntTest.ok || !ntTest.username) {
-        console.error('❌ [TESTE NOTIFIQUE OBRIGATÓRIO] Falhou:', ntTest.error || 'sem username');
         return {
           ok: false,
           error: ntTest.error || 'Erro ao gerar teste no Gestor Notifique. Tente novamente em instantes.',
         };
       }
-      natvUser = {
+      createdUser = {
+        id: null,
+        server_id: null,
+        package_id: null,
         username: ntTest.username,
         password: ntTest.password || '',
         domain: ntTest.domain || process.env.XTREAM_HOST || '',
       };
-      console.log(`🧪 [TESTE NOTIFIQUE] Criado com sucesso: ${natvUser.username}`);
     } else {
-      if (!activeReseller.natv_api_key) {
-        return { ok: false, error: 'Revendedor sem chave NATV configurada.' };
+      const sigma = getSigmaClientForReseller(activeReseller);
+      const ctx = await getSigmaContext(activeReseller);
+      if (!ctx.defaultServerId || !ctx.trialPackage?.id) {
+        return {
+          ok: false,
+          error: 'Nenhum servidor ou pacote de teste (is_trial: YES) ativo encontrado na conta Sigma.',
+        };
       }
-      const clientPhone = String(lead.phone || '').replace(/@.*$/, '').replace(/\D/g, '');
-      let natvRes = await fetch('https://revenda.pixbot.link/user', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${activeReseller.natv_api_key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ minutes: '60', ...(clientPhone ? { username: clientPhone } : {}) }),
-      });
-      natvUser = await natvRes.json().catch(() => ({}));
 
-      if ((!natvRes.ok || !natvUser?.username) && clientPhone) {
-        console.warn(`⚠️ [NATV GERAR TESTE] Falhou com username ${clientPhone} (status ${natvRes.status}). Tentando usuário automático...`);
-        natvRes = await fetch('https://revenda.pixbot.link/user', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${activeReseller.natv_api_key}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ minutes: '60' }),
+      const cleanPhone = String(lead.phone || '').endsWith('@lid')
+        ? ''
+        : String(lead.phone || '').replace(/@.*$/, '').replace(/\D/g, '');
+
+      const basePayload = {
+        server_id: ctx.trialPackage.server_id || ctx.defaultServerId,
+        package_id: ctx.trialPackage.id,
+        trial_hours: 1,
+        connections: 1,
+        name: String(lead.name || 'Cliente').trim().slice(0, 80),
+        email: candidateEmail,
+        ...(cleanPhone ? { whatsapp: cleanPhone } : {}),
+        note: `Teste 1h gerado pelo ${activeReseller.bot_name || DEFAULT_BOT_NAME}`,
+      };
+
+      let customer = null;
+      try {
+        const res = await sigma.createCustomer({
+          ...basePayload,
+          ...(cleanPhone ? { username: cleanPhone } : {}),
         });
-        natvUser = await natvRes.json().catch(() => ({}));
+        customer = res.data;
+      } catch (err) {
+        // 409 = username já existe -> cria deixando o Sigma gerar username único automaticamente
+        if (err instanceof SigmaApiError && err.status === 409) {
+          console.warn(`⚠️ [SIGMA TESTE] Username ${cleanPhone} já existe (409). Criando com usuário automático...`);
+          const res2 = await sigma.createCustomer(basePayload);
+          customer = res2.data;
+        } else {
+          throw err;
+        }
       }
 
-      if (!natvRes.ok || !natvUser?.username) {
-        console.error('❌ [NATV GERAR TESTE] Falha:', natvRes.status, natvUser);
-        return { ok: false, error: 'Erro ao gerar teste na NATV.' };
+      if (!customer?.username) {
+        return { ok: false, error: 'Sigma API não retornou os dados do teste criado.' };
       }
+
+      const resolvedDomain =
+        ctx.dnsByServer[String(customer.server_id || basePayload.server_id)] ||
+        extractHostFromUrl(customer.m3u_url || customer.playlist || '') ||
+        ctx.defaultDns ||
+        process.env.XTREAM_HOST ||
+        '';
+
+      createdUser = {
+        id: customer.id || null,
+        server_id: customer.server_id || basePayload.server_id,
+        package_id: customer.package_id || basePayload.package_id,
+        username: customer.username,
+        password: customer.password || '',
+        domain: resolvedDomain,
+      };
+      console.log(`🧪 [SIGMA TESTE 1H] Criado: ${createdUser.username} (#${createdUser.id || '-'}) | DNS: ${resolvedDomain || '-'}`);
     }
 
     lead.stage = 'TESTE';
-    lead.natv_username = natvUser.username;
-    lead.natv_password = natvUser.password || null;
-    lead.natv_domain = natvUser.domain || lead.natv_domain || null;
+    lead.sigma_customer_id = createdUser.id || lead.sigma_customer_id || null;
+    lead.sigma_server_id = createdUser.server_id || lead.sigma_server_id || null;
+    lead.sigma_package_id = createdUser.package_id || lead.sigma_package_id || null;
+    lead.natv_username = createdUser.username;
+    lead.natv_password = createdUser.password || null;
+    lead.natv_domain = createdUser.domain || lead.natv_domain || null;
     lead.test_created_at = new Date().toISOString();
+    lead.test_checkin_15m_sent = false;
     lead.test_ending_alert_sent = false;
     lead.test_ended_alert_sent = false;
     lead.thinking_after_test = false;
@@ -4203,23 +4488,35 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     await pool.query(
       `UPDATE leads
        SET stage = 'TESTE',
+           sigma_customer_id = COALESCE($5, sigma_customer_id),
+           sigma_server_id = COALESCE($6, sigma_server_id),
+           sigma_package_id = COALESCE($7, sigma_package_id),
            natv_username = $1,
            natv_password = $2,
            natv_domain = COALESCE($3, natv_domain),
            followup_step = 0,
            test_created_at = now(),
+           test_checkin_15m_sent = false,
            test_ending_alert_sent = false,
            test_ended_alert_sent = false,
            thinking_after_test = false,
            thinking_followup_sent = false,
            thinking_marked_at = NULL
        WHERE id = $4`,
-      [natvUser.username, natvUser.password || null, natvUser.domain || null, lead.id]
+      [
+        createdUser.username,
+        createdUser.password || null,
+        createdUser.domain || null,
+        lead.id,
+        createdUser.id || null,
+        createdUser.server_id || null,
+        createdUser.package_id || null,
+      ]
     );
 
     sendMetaCapiEvent(activeReseller, 'StartTrial', {
       lead,
-      eventId: `trial_${lead.id}_${natvUser.username}`,
+      eventId: `trial_${lead.id}_${createdUser.username}`,
       customData: { content_name: lead.chosen_app || 'Teste Grátis 1h' },
     }).catch(() => {});
 
@@ -4228,40 +4525,20 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
         activeReseller.id,
         Number(activeReseller.cost_per_test ?? 0.30),
         'test_created',
-        `Teste gerado: ${natvUser.username}`
+        `Teste gerado: ${createdUser.username}`
       );
-    }
-
-    let maxplayerCadastrado = false;
-    let maxplayerErro = null;
-    const normalizedApp = String(lead.chosen_app || '').toUpperCase().replace(/\s+/g, '');
-    const isMaxPlayer = normalizedApp.includes('MAXPLAYER');
-    if (isMaxPlayer) {
-      if (activeReseller.maxplayer_token) {
-        console.log(`🔄 [MAXPLAYER] Sincronizando usuário ${natvUser.username} (app: ${lead.chosen_app})...`);
-        const mpSync = await syncUserToMaxPlayer(activeReseller, lead, natvUser);
-        maxplayerCadastrado = Boolean(mpSync.ok);
-        if (!mpSync.ok) {
-          maxplayerErro = mpSync.error || 'Falha ao cadastrar no MaxPlayer';
-          console.error(`❌ [MAXPLAYER] Falha ao sincronizar ${natvUser.username}: ${maxplayerErro}`);
-        }
-      } else {
-        maxplayerErro = 'Revendedor sem Api-Token do MaxPlayer configurado.';
-        console.warn(`⚠️ [MAXPLAYER] Lead escolheu ${lead.chosen_app}, mas revendedor ${activeReseller.id} está sem maxplayer_token salvo.`);
-      }
     }
 
     return {
       ok: true,
-      usuario: natvUser.username,
-      senha: natvUser.password || '',
-      dominio: natvUser.domain || process.env.XTREAM_HOST || '',
-      maxplayer_cadastrado: maxplayerCadastrado,
-      maxplayer_erro: maxplayerErro,
+      customer_id: createdUser.id || null,
+      usuario: createdUser.username,
+      senha: createdUser.password || '',
+      dominio: createdUser.domain || process.env.XTREAM_HOST || '',
     };
   } catch (err) {
-    console.error('❌ [GERAR TESTE] Exceção:', err.message);
-    return { ok: false, error: 'Erro interno ao gerar teste.' };
+    console.error('❌ [GERAR TESTE SIGMA] Erro:', err.message);
+    return { ok: false, error: err.message || 'Erro interno ao gerar teste no Sigma.' };
   }
 }
 
@@ -4271,20 +4548,14 @@ function formatRealTestMessage(activeReseller, lead, testData) {
   const p = testData.senha;
   const d = testData.dominio;
 
-  if (appUpper.includes('HD PLAYER')) {
-    const hdPlayerHost = getResellerHdPlayerHost(activeReseller);
-    const macAsk = lead?.hd_player_mac
-      ? `Me avisa assim que entrar! 😊`
-      : `Se ainda não mandou, pode me mandar uma foto da tela inicial do HD Player mostrando o *MAC* pra gente já deixar seu aparelho vinculado certinho? 📺`;
+  if (appUpper.includes('ZUXO') || appUpper.includes('MEDIA STATION')) {
     return (
-      `Seu teste está pronto! No HD Player, escolha a opção *XC ACCOUNT* (ou Conta XC) e preencha estes dados:\n\n` +
-      `Host: ${hdPlayerHost}\n` +
-      `Usuário: ${u}\n` +
-      `Senha: ${p}\n\n` +
-      macAsk
+      `Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:\n\n` +
+      `Campo 1: slim\n` +
+      `Campo 2: ${u}\n` +
+      `Campo 3: ${p}`
     );
   }
-
   if (appUpper.includes('WATCH HUB') && activeReseller?.watch_hub_code) {
     return (
       `Seu teste está pronto, aqui os dados:\n` +
@@ -4293,26 +4564,26 @@ function formatRealTestMessage(activeReseller, lead, testData) {
       `Senha: ${p}`
     );
   }
-  if (appUpper.includes('PLAYER MASTER')) {
+  if (appUpper.includes('IPTV SMARTERS') || appUpper.includes('SMARTERS')) {
     return (
-      `Seu teste está pronto! Basta abrir o PLAYER MASTER e entrar com estes dados:\n\n` +
-      `Código: 4100\n` +
+      `Seu teste está pronto! No *IPTV Smarters*, escolha entrar com *Xtream Codes API* e preencha:\n\n` +
+      `Nome: TV\n` +
+      `Usuário: ${u}\n` +
+      `Senha: ${p}\n` +
+      (d ? `URL: ${d}` : '')
+    );
+  }
+  if (appUpper.includes('SLIM SMART') || appUpper.includes('SLIM IBO') || appUpper.includes('SLIM XC')) {
+    return (
+      `Seu teste está pronto! Basta abrir o *${lead.chosen_app}* e entrar com estes dados:\n\n` +
       `Usuário: ${u}\n` +
       `Senha: ${p}`
     );
   }
-  if (appUpper === 'PC' || appUpper.includes('COMPUTADOR') || appUpper.includes('NOTEBOOK') || appUpper.includes('VOUASSISTIR') || appUpper.includes('WEB')) {
+  if (appUpper === 'PC' || appUpper.includes('COMPUTADOR') || appUpper.includes('NOTEBOOK') || appUpper.includes('WEB')) {
     return (
       `Seu teste está pronto! Basta acessar pelo navegador no seu computador e entrar com estes dados:\n\n` +
-      `Site: vouassistir.com\n` +
-      `Código: 4100\n` +
-      `Usuário: ${u}\n` +
-      `Senha: ${p}`
-    );
-  }
-  if (appUpper.includes('MAXPLAYER') || appUpper.includes('TXS PRO')) {
-    return (
-      `Seu teste está pronto! Basta abrir o ${lead.chosen_app} e entrar com estes dados:\n\n` +
+      `Site: http://slim.webplayer.top\n` +
       `Usuário: ${u}\n` +
       `Senha: ${p}`
     );
@@ -4444,7 +4715,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
              SET needs_human = true, last_interaction = now()
              WHERE reseller_id = $1
                AND phone = $2
-               AND COALESCE(instance_name, '') LIKE 'jose_sup_%'`,
+               AND COALESCE(instance_name, '') LIKE 'sigma_sup_%'`,
             [inst.reseller_id, remoteJid]
           );
           console.log(`✋ [HUMANO ASSUMIU NO CELULAR] IA pausada no Suporte para ${remoteJid}`);
@@ -4462,7 +4733,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               `SELECT id FROM leads
                WHERE reseller_id = $1
                  AND phone = $2
-                 AND COALESCE(instance_name, '') NOT LIKE 'jose_sup_%'
+                 AND COALESCE(instance_name, '') NOT LIKE 'sigma_sup_%'
                ORDER BY last_interaction DESC NULLS LAST
                LIMIT 1`,
               [inst.reseller_id, remoteJid]
@@ -4646,7 +4917,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
     let leadRes = await pool.query(
       `SELECT * FROM leads
        WHERE reseller_id = $1
-         AND (COALESCE(instance_name, '') LIKE 'jose_sup_%') = $5
+         AND (COALESCE(instance_name, '') LIKE 'sigma_sup_%') = $5
          AND (
            phone = ANY($2::text[])
            OR ($3 <> '' AND phone NOT LIKE '%@lid' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $3)
@@ -4742,8 +5013,8 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       );
       return;
     }
-    
-        // Respeita a pausa da IA (botão Pausar IA) tanto no Vendas quanto no Suporte
+
+    // Respeita a pausa da IA (botão Pausar IA) tanto no Vendas quanto no Suporte
     if (lead.needs_human) {
       console.log(`⏸️ [IA PAUSADA] Ignorando resposta automática para ${remoteJid}`);
       return;
@@ -4756,7 +5027,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
     );
     const history = histRes.rows
       .reverse()
-      .filter((m) => !/^\[(Logo enviado|V[ií]deo tutorial enviado|V[ií]deo DNS enviado|[ÁA]udio de remarketing enviado)/i.test(String(m.content || '').trim()))
+      .filter((m) => !/^\[(Logo enviado|V[ií]deo tutorial enviado|V[ií]deo DNS enviado|[ÁA]udio de remarketing enviado|[ÁA]udio explicativo enviado)/i.test(String(m.content || '').trim()))
       .map((m) => ({
         role: m.sender === 'client' ? 'user' : 'assistant',
         content: m.sender === 'human' ? `[Atendente humano enviou]: ${m.content}` : m.content,
@@ -4767,7 +5038,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         type: 'function',
         function: {
           name: 'enviar_logo_app',
-          description: 'Envia a imagem do logo e o vídeo tutorial específico da TV para o aplicativo recomendado.',
+          description: 'Envia a imagem do logo, o vídeo tutorial específico da TV e o áudio explicativo (voz masc/fem) para o aplicativo recomendado.',
           parameters: {
             type: 'object',
             properties: {
@@ -4801,6 +5072,21 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       {
         type: 'function',
         function: {
+          name: 'consultar_catalogo_natv',
+          description: 'Consulta o catálogo real da NATV (canais ao vivo, filmes e séries) quando o cliente perguntar se tem ou disser que não achou algum canal, programa, filme ou série.',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'Nome do canal, filme, série ou programa que o cliente procura.' },
+              type: { type: 'string', enum: ['all', 'live', 'vod', 'series'], description: 'Tipo de conteúdo (use all se não tiver certeza).' },
+            },
+            required: ['query'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
           name: 'gerar_teste',
           description: 'Gera um teste grátis de 60 minutos na conta NATV/Notifique do revendedor (exige e-mail válido do cliente antes de gerar).',
           parameters: {
@@ -4823,10 +5109,22 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         type: 'function',
         function: {
           name: 'consultar_status_natv',
-          description: 'Consulta na NATV se o usuário do cliente está ativo, vencido, bloqueado e telas.',
+          description: 'Consulta no painel Sigma se o usuário do cliente está ACTIVE, INACTIVE ou EXPIRED, vencimento, senha, DNS e telas.',
           parameters: {
             type: 'object',
-            properties: { username: { type: 'string', description: 'Nome de usuário do cliente na NATV.' } },
+            properties: { username: { type: 'string', description: 'Nome de usuário exato do cliente no Sigma.' } },
+            required: ['username'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'ressincronizar_cliente',
+          description: 'Ressincroniza o cliente no servidor de provisionamento Sigma (POST /customers/{customer}/resync) quando o plano está ativo mas o sinal travou ou não carrega.',
+          parameters: {
+            type: 'object',
+            properties: { username: { type: 'string', description: 'Nome de usuário do cliente no Sigma.' } },
             required: ['username'],
           },
         },
@@ -4891,7 +5189,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       {
         type: 'function',
         function: {
-                    name: 'chamar_humano',
+          name: 'chamar_humano',
           description: 'Uso EXCLUSIVO para erros definitivos que o bot não consegue resolver sozinho (falha real em ferramenta, problema de pagamento ou cliente insistindo em humano). NUNCA chamar apenas porque o Clouddy ou o teste está sendo criado/processado.',
           parameters: { type: 'object', properties: {} },
         },
@@ -4956,7 +5254,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         const args = JSON.parse(toolCall.function.arguments || '{}');
         let toolResult = 'ok';
 
-                if (fnName === 'enviar_logo_app') {
+        if (fnName === 'enviar_logo_app') {
           const appName = String(args.app_name || '').trim();
           const tvBrand = String(args.tv_brand || '').trim();
           const tvSlug = normalizeTvSlug(tvBrand);
@@ -5019,10 +5317,27 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             );
           }
 
-          if (logoUrl || videoSent) {
-            toolResult = `${logoUrl ? `Logo do ${appName}` : ''}${logoUrl && videoSent ? ' e ' : ''}${videoSent ? `vídeo tutorial (${videoFile})` : ''} enviado com sucesso.${maxplayerNote} Agora responda ao cliente em texto curto pedindo para instalar o ${appName} na loja da TV e mandar foto da tela inicial quando abrir.`;
+          // Envia áudio explicativo do app (voz masculina ou feminina configurada na revenda)
+          const voice = getResellerFollowupSettings(activeReseller).audio_voice;
+          const appAudioFile = resolveAppExplanationAudio(appName, voice);
+          const audioSent = await sendWhatsAppAudio(instance, remoteJid, appAudioFile, fallbackJid);
+          if (audioSent) {
+            await pool.query(
+              `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
+              [lead.id, `[Áudio explicativo enviado: ${appAudioFile}]`]
+            );
+          }
+
+          const sentItems = [
+            logoUrl ? `Logo do ${appName}` : '',
+            videoSent ? `vídeo tutorial (${videoFile})` : '',
+            audioSent ? `áudio explicativo (${appAudioFile})` : '',
+          ].filter(Boolean);
+
+          if (sentItems.length > 0) {
+            toolResult = `${sentItems.join(', ')} enviado(s) com sucesso.${maxplayerNote} Agora responda ao cliente em texto curto pedindo para instalar o ${appName} na loja da TV e mandar foto da tela inicial quando abrir.`;
           } else {
-            toolResult = `App ${appName} registrado (sem imagem de logo ou vídeo ainda cadastrado).${maxplayerNote} Agora responda ao cliente em texto curto orientando a instalar o ${appName} e avisar quando abrir.`;
+            toolResult = `App ${appName} registrado (sem imagem de logo, vídeo ou áudio ainda cadastrado).${maxplayerNote} Agora responda ao cliente em texto curto orientando a instalar o ${appName} e avisar quando abrir.`;
           }
         }
 
@@ -5047,6 +5362,36 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           }
         }
 
+        if (fnName === 'consultar_catalogo_natv') {
+          const host = lead.natv_domain || process.env.XTREAM_HOST || getResellerHdPlayerHost(activeReseller);
+          const result = await searchNatvCatalog(
+            host,
+            lead.natv_username,
+            lead.natv_password,
+            args.query,
+            args.type || 'all'
+          );
+          if (!result.ok) {
+            toolResult = JSON.stringify({
+              ok: false,
+              erro: result.error,
+              instrucao: 'Informe com educação que pode liberar um teste grátis de 1 hora para ele conferir direto na tela e pergunte a marca da TV.',
+            });
+          } else if (result.encontrados > 0) {
+            toolResult = JSON.stringify({
+              ok: true,
+              resultados: result.resultados,
+              instrucao: 'Confirme ao cliente que TEMOS sim no catálogo, informe o nome exato como está cadastrado (e se é Canal ao Vivo, Filme ou Série) para ele pesquisar na lupa do app — e se ele ainda não testou, já puxe para liberar o teste grátis de 1 hora.',
+            });
+          } else {
+            toolResult = JSON.stringify({
+              ok: true,
+              resultados: [],
+              instrucao: 'Não foi encontrado com esse nome exato. Diga com educação que não encontrou por esse título, sugira tentar buscar por uma palavra-chave mais curta ou pergunte se tem outro nome/ano.',
+            });
+          }
+        }
+
         if (fnName === 'marcar_vai_pensar') {
           await pool.query(
             `UPDATE leads
@@ -5063,64 +5408,175 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         }
 
         if (fnName === 'consultar_status_natv') {
-          const busca = String(args.username || lead.natv_username || lead.phone || '').trim().toLowerCase();
-          if (!activeReseller.natv_api_key) {
-            toolResult = 'Erro: revendedor sem chave NATV configurada.';
+          const busca = String(args.username || lead.natv_username || '').trim();
+          const hasSigma = Boolean(getSigmaTokenForReseller(activeReseller));
+          const hasNotifique = isNotifiqueReseller(activeReseller);
+
+          if (!hasSigma && !hasNotifique) {
+            toolResult = 'Erro: revendedor sem Token Sigma nem Chave Notifique configurada.';
+          } else if (hasNotifique && !hasSigma) {
+            try {
+              const ntToken = activeReseller.gestor_token.trim();
+              let found = busca ? await findNotifiqueClientByUsername(ntToken, busca) : null;
+              if (!found) {
+                const whats = getCleanBrazilWhats(lead.phone || busca);
+                if (whats) found = await findNotifiqueClientByWhats(ntToken, whats);
+              }
+              if (!found?.raw) {
+                toolResult = JSON.stringify({
+                  encontrado: false,
+                  mensagem: 'Usuário não encontrado no Gestor Notifique. Confirme o login ou WhatsApp cadastrado.',
+                });
+              } else {
+                const c = found.raw;
+                const username = String(c.login || c.usuario || c.username || busca || '').trim();
+                const password = String(c.senha || c.password || '').trim() || null;
+                const rawDom = String(c.dominio || c.dns || c.host || c.url || '').trim();
+                const domain = extractHostFromUrl(rawDom) || lead.natv_domain || process.env.XTREAM_HOST || null;
+                const rawExp = c.vencimento || c.data_vencimento || c.expires_at || c.exp_date || '';
+                const expMs = parseNotifiqueDateMs(rawExp);
+                const rawStatus = String(c.status || c.situacao || '').trim().toUpperCase();
+                const expired =
+                  rawStatus.includes('VENC') ||
+                  rawStatus === 'EXPIRED' ||
+                  (!Number.isNaN(expMs) && expMs < Date.now());
+                const expFormatted = !Number.isNaN(expMs)
+                  ? new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }).format(new Date(expMs))
+                  : rawExp || 'Não informado';
+                const maxTelas = Number(c.telas || c.conexoes || c.connections || 1) || 1;
+
+                if (username) {
+                  lead.natv_username = username;
+                  lead.natv_password = password || lead.natv_password;
+                  lead.natv_domain = domain || lead.natv_domain;
+                  await pool.query(
+                    `UPDATE leads
+                     SET natv_username = $1,
+                         natv_password = COALESCE($2, natv_password),
+                         natv_domain = COALESCE($3, natv_domain)
+                     WHERE id = $4`,
+                    [username, password, domain, lead.id]
+                  );
+                }
+
+                toolResult = JSON.stringify({
+                  encontrado: true,
+                  origem: 'notifique',
+                  customer_id: String(found.id),
+                  usuario: username || 'Não informado',
+                  senha: password,
+                  dominio: domain,
+                  status: expired ? 'VENCIDO' : rawStatus || 'ATIVO',
+                  vencimento: expFormatted,
+                  max_telas: maxTelas,
+                  servidor: c.servidor || c.nome_servidor || null,
+                  pacote: c.plano || c.pacote || null,
+                });
+              }
+            } catch (err) {
+              toolResult = JSON.stringify({ encontrado: false, erro: err.message || 'Erro ao consultar Notifique.' });
+            }
+          } else if (!busca) {
+            toolResult = JSON.stringify({ encontrado: false, mensagem: 'Peça o nome de usuário ao cliente para consultar.' });
           } else {
             try {
-              const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-              const natvRes = await fetch(`${baseUrl}/report/allusers`, {
-                method: 'GET',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeReseller.natv_api_key}` },
-              });
-              if (natvRes.ok) {
-                const data = await natvRes.json();
-                const lista = Array.isArray(data) ? data : data.users || data.data || data.clients || [];
-                const buscaLimpa = busca.replace(/\D/g, '');
-                const found = lista.find((u) => {
-                  const userLogin = String(u.u || '').trim().toLowerCase();
-                  const userLimpo = userLogin.replace(/\D/g, '');
-                  return userLogin === busca || (buscaLimpa.length >= 8 && userLimpo.endsWith(buscaLimpa.slice(-8)));
-                });
-                if (!found) {
-                  toolResult = JSON.stringify({ encontrado: false, mensagem: 'Usuário não encontrado no painel NATV.' });
-                } else {
-                  lead.natv_username = found.u;
-                  await pool.query('UPDATE leads SET natv_username = $1, natv_password = COALESCE($2, natv_password) WHERE id = $3', [
-                    found.u,
-                    found.p || null,
-                    lead.id,
-                  ]);
-                  const expMs = found.e ? Date.parse(String(found.e).replace(' ', 'T')) : NaN;
-                  const expired = !Number.isNaN(expMs) && expMs < Date.now();
-                  const ultimoAcesso = found.l || null;
-                  const maxTelas = Number(found.c || 1);
-                  let usoRecente = false;
-                  if (ultimoAcesso) {
-                    const dataAcesso = new Date(ultimoAcesso.replace(' ', 'T') + '-03:00');
-                    const diffMinutos = (Date.now() - dataAcesso.getTime()) / 60000;
-                    if (!Number.isNaN(diffMinutos) && diffMinutos >= -5 && diffMinutos <= 15) usoRecente = true;
-                  }
-                  toolResult = JSON.stringify({
-                    encontrado: true,
-                    usuario: found.u,
-                    senha: found.p || null,
-                    dominio: lead.natv_domain || process.env.XTREAM_HOST || null,
-                    mac_hd_player: lead.hd_player_mac || null,
-                    status: expired ? 'VENCIDO' : String(found.t || 'ATIVO').toUpperCase(),
-                    bloqueado: found.b === 'Yes' || found.b === true,
-                    vencimento: found.e || 'Não informado',
-                    max_telas: maxTelas,
-                    ultimo_acesso: ultimoAcesso,
-                    possivel_tela_ocupada: maxTelas === 1 && usoRecente,
-                  });
-                }
-              } else {
-                toolResult = JSON.stringify({ encontrado: false, erro: 'Painel NATV temporariamente ocupado.' });
+              const sigma = getSigmaClientForReseller(activeReseller);
+              let found = await sigma.findCustomerByUsername(busca);
+              if (!found && busca.length >= 3) {
+                const partial = await sigma.listCustomers({ username: busca, per_page: 10 });
+                found = Array.isArray(partial.data) ? partial.data[0] : null;
               }
-            } catch {
-              toolResult = JSON.stringify({ encontrado: false, erro: 'Erro interno ao consultar NATV.' });
+              if (!found) {
+                toolResult = JSON.stringify({ encontrado: false, mensagem: 'Usuário não encontrado no painel Sigma.' });
+              } else {
+                const domain = extractHostFromUrl(found.m3u_url || found.playlist || '') || lead.natv_domain || process.env.XTREAM_HOST || null;
+                lead.sigma_customer_id = found.id;
+                lead.sigma_server_id = found.server_id || lead.sigma_server_id;
+                lead.natv_username = found.username;
+                lead.natv_password = found.password || lead.natv_password;
+                lead.natv_domain = domain || lead.natv_domain;
+
+                await pool.query(
+                  `UPDATE leads
+                   SET sigma_customer_id = $1,
+                       sigma_server_id = COALESCE($2, sigma_server_id),
+                       natv_username = $3,
+                       natv_password = COALESCE($4, natv_password),
+                       natv_domain = COALESCE($5, natv_domain)
+                   WHERE id = $6`,
+                  [found.id, found.server_id || null, found.username, found.password || null, domain, lead.id]
+                );
+
+                const expMs = found.expires_at ? Date.parse(found.expires_at) : NaN;
+                const expired = String(found.status || '').toUpperCase() === 'EXPIRED' || (!Number.isNaN(expMs) && expMs < Date.now());
+                const expFormatted = !Number.isNaN(expMs)
+                  ? new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }).format(new Date(expMs))
+                  : 'Não informado';
+
+                toolResult = JSON.stringify({
+                  encontrado: true,
+                  origem: 'sigma',
+                  customer_id: found.id,
+                  usuario: found.username,
+                  senha: found.password || null,
+                  dominio: domain,
+                  status: expired ? 'VENCIDO' : String(found.status || 'ACTIVE').toUpperCase(),
+                  eh_teste: found.is_trial === 'YES',
+                  vencimento: expFormatted,
+                  max_telas: Number(found.connections || 1),
+                  servidor: found.server || null,
+                  pacote: found.package || null,
+                });
+              }
+            } catch (err) {
+              toolResult = JSON.stringify({ encontrado: false, erro: err.message || 'Erro ao consultar Sigma.' });
             }
+          }
+        }
+
+        if (fnName === 'ressincronizar_cliente') {
+          const busca = String(args.username || lead.natv_username || '').trim();
+          const hasSigma = Boolean(getSigmaTokenForReseller(activeReseller));
+          const hasNotifique = isNotifiqueReseller(activeReseller);
+          try {
+            if (hasNotifique && !hasSigma) {
+              const ntToken = activeReseller.gestor_token.trim();
+              let found = busca ? await findNotifiqueClientByUsername(ntToken, busca) : null;
+              if (!found) {
+                const whats = getCleanBrazilWhats(lead.phone || busca);
+                if (whats) found = await findNotifiqueClientByWhats(ntToken, whats);
+              }
+              if (!found?.id) {
+                toolResult = JSON.stringify({ ok: false, erro: 'Cliente não localizado no Notifique para sincronizar.' });
+              } else {
+                const syncRes = await fetch(
+                  `${NOTIFIQUE_API_BASE}/clientes/${encodeURIComponent(found.id)}/sincronizar`,
+                  { method: 'POST', headers: { Authorization: `Bearer ${ntToken}`, 'Content-Type': 'application/json' } }
+                );
+                if (syncRes.ok) {
+                  toolResult = JSON.stringify({ ok: true, mensagem: 'Cliente sincronizado com sucesso via Notifique! Peça ao cliente para fechar e abrir o aplicativo novamente.' });
+                } else {
+                  toolResult = JSON.stringify({ ok: false, erro: `Notifique retornou status ${syncRes.status} ao sincronizar.` });
+                }
+              }
+            } else if (!hasSigma) {
+              toolResult = JSON.stringify({ ok: false, erro: 'Token Sigma não configurado.' });
+            } else {
+              const sigma = getSigmaClientForReseller(activeReseller);
+              let customerId = lead.sigma_customer_id || null;
+              if (!customerId && busca) {
+                const found = await sigma.findCustomerByUsername(busca);
+                customerId = found?.id || null;
+              }
+              if (!customerId) {
+                toolResult = JSON.stringify({ ok: false, erro: 'Cliente não localizado no Sigma para ressincronizar.' });
+              } else {
+                await sigma.resyncCustomer(customerId);
+                toolResult = JSON.stringify({ ok: true, mensagem: 'Cliente ressincronizado com sucesso no servidor Sigma! Peça ao cliente para fechar e abrir o aplicativo novamente.' });
+              }
+            }
+          } catch (err) {
+            toolResult = JSON.stringify({ ok: false, erro: err.message || 'Falha ao ressincronizar cliente.' });
           }
         }
 
@@ -5248,7 +5704,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               }
             }
           } else {
-            console.log(`🔒 [CLOUDDY] Usando o MESMO teste já gerado (${lead.natv_username},${Math.round(ageMin)}/60 min).`);
+            console.log(`🔒 [CLOUDDY] Usando o MESMO teste já gerado (${lead.natv_username}, ${Math.round(ageMin)}/60 min).`);
           }
 
           if (lead.natv_username && lead.natv_password && toolResult === 'ok') {
@@ -5360,7 +5816,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             const digits = String(activeReseller.support_whatsapp).replace(/\D/g, '');
             const supportNumber = digits.length <= 11 ? `55${digits}` : digits;
             const clientPhone = String(lead.phone || '').replace(/@.*$/, '');
-            const botLabel = activeReseller.bot_name || 'José';
+            const botLabel = activeReseller.bot_name || DEFAULT_BOT_NAME;
             const originLabel = isSupportBot ? `${botLabel} Suporte` : `${botLabel} Vendas`;
             const alertMsg = isSupportBot
               ? `🚨 *Atendimento Humano Solicitado (${originLabel})*\n\nCliente: ${lead.name || 'Sem nome'}\nNúmero: ${clientPhone}\nÚltima msg: ${previewMsg}\n\nA IA foi pausada nessa conversa para você assumir.`
@@ -5392,7 +5848,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
     // Limpa qualquer tag técnica que a IA tente imitar antes de enviar ao WhatsApp
     if (replyText) {
       replyText = replyText
-        .replace(/\[(Logo enviado|V[ií]deo tutorial enviado|V[ií]deo DNS enviado|[ÁA]udio de remarketing enviado)[^\]]*\]\s*/gi, '')
+        .replace(/\[(Logo enviado|V[ií]deo tutorial enviado|V[ií]deo DNS enviado|[ÁA]udio de remarketing enviado|[ÁA]udio explicativo enviado)[^\]]*\]\s*/gi, '')
         .trim();
     }
 
@@ -5452,9 +5908,9 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         }
         await pool.query(`INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`, [lead.id, replyText]);
         await pool.query('UPDATE leads SET last_message = $1, last_interaction = now() WHERE id = $2', [replyText, lead.id]);
-          } else {
+      } else {
         processedMessages.delete(msgId);
-        console.error(`❌ [FALHA TOTAL ENVIO] Não foi possível entregar resposta para ${remoteJid} (fallback:${fallbackJid || 'nenhum'})`);
+        console.error(`❌ [FALHA TOTAL ENVIO] Não foi possível entregar resposta para ${remoteJid} (fallback: ${fallbackJid || 'nenhum'})`);
       }
     }
   } finally {
@@ -5962,7 +6418,7 @@ app.get('/api/leads', auth, async (req, res) => {
          COALESCE(archived, false) AS archived,
          tab, instance_name, test_created_at, created_at,
          CASE
-           WHEN COALESCE(instance_name, '') LIKE 'jose_sup_%' THEN 'support'
+           WHEN COALESCE(instance_name, '') LIKE 'sigma_sup_%' THEN 'support'
            ELSE 'sales'
          END AS bot_type
        FROM leads
@@ -6049,43 +6505,61 @@ app.get('/api/leads/stats', auth, async (req, res) => {
       endDate = new Date(startOfTodayBr.getTime() + DAY_MS);
     }
 
+    const startIso = startDate.toISOString();
+    const endIso = endDate.toISOString();
+
     const [convResult, testsResult, salesResult] = await Promise.all([
       pool.query(
         `SELECT COUNT(*) AS conversations
          FROM leads
          WHERE reseller_id = $1
-           AND COALESCE(instance_name, '') NOT LIKE 'jose_sup_%'
-           AND created_at >= $2
-           AND created_at < $3`,
-        [req.user.id, startDate, endDate]
+           AND COALESCE(instance_name, '') NOT LIKE 'sigma_sup_%'
+           AND created_at >= $2::timestamptz
+           AND created_at < $3::timestamptz`,
+        [req.user.id, startIso, endIso]
       ),
       pool.query(
         `SELECT COUNT(*) AS tests
          FROM leads
          WHERE reseller_id = $1
-           AND test_created_at >= $2
-           AND test_created_at < $3`,
-        [req.user.id, startDate, endDate]
+           AND test_created_at >= $2::timestamptz
+           AND test_created_at < $3::timestamptz`,
+        [req.user.id, startIso, endIso]
       ),
       pool.query(
-        `SELECT COUNT(*) AS sales
+        `SELECT
+           COUNT(*)::int AS sales,
+           COALESCE(SUM(CASE WHEN COALESCE(amount, 0) > 0 THEN amount ELSE 0 END), 0)::numeric(12,2) AS revenue,
+           COALESCE(
+             json_agg(
+               json_build_object(
+                 'payment_id', payment_id,
+                 'amount', amount,
+                 'created_at', created_at
+               ) ORDER BY created_at DESC
+             ) FILTER (WHERE payment_id IS NOT NULL),
+             '[]'::json
+           ) AS items
          FROM processed_payments
          WHERE reseller_id = $1
            AND lead_id IS NOT NULL
-           AND created_at >= $2
-           AND created_at < $3`,
-        [req.user.id, startDate, endDate]
+           AND payment_id NOT LIKE 'wallet_%'
+           AND created_at >= $2::timestamptz
+           AND created_at < $3::timestamptz`,
+        [req.user.id, startIso, endIso]
       ),
     ]);
 
     const conversations = Number(convResult.rows[0]?.conversations || 0);
     const tests = Number(testsResult.rows[0]?.tests || 0);
     const sales = Number(salesResult.rows[0]?.sales || 0);
+    const revenue = Number(salesResult.rows[0]?.revenue || 0);
     const conversionRate =
       conversations > 0 ? Number(((sales / conversations) * 100).toFixed(1)) : 0;
 
     console.log(
-      `📊 [STATS ${req.user.id.slice(0, 6)} | ${customDate || rawPeriod}] Conversas: ${conversations} | Testes: ${tests} | Vendas: ${sales}`
+      `📊 [STATS ${req.user.id.slice(0, 6)} | ${customDate || rawPeriod}] Conversas: ${conversations} | Testes: ${tests} | Vendas: ${sales} | Valor: R$ ${formatBRL(revenue)}` +
+        (sales > 0 ? ` | Itens: ${JSON.stringify(salesResult.rows[0]?.items)}` : '')
     );
 
     res.json({
@@ -6093,10 +6567,13 @@ app.get('/api/leads/stats', auth, async (req, res) => {
       conversations_today: conversations,
       tests_today: tests,
       sales_today: sales,
+      revenue_today: revenue,
+      gross_sales: revenue,
       conversion_rate: conversionRate,
       conversations,
       tests,
       sales,
+      revenue,
     });
   } catch (err) {
     console.error('❌ [ERRO /api/leads/stats]:', err.message);
@@ -6161,7 +6638,7 @@ app.post('/api/leads/:leadId/messages', auth, async (req, res) => {
       `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'human', $2) RETURNING id, sender, content, content AS text, media_url, created_at`,
       [lead.id, text.trim()]
     );
-    const isSupportInstance = String(instanceName || '').startsWith('jose_sup_');
+    const isSupportInstance = String(instanceName || '').startsWith('sigma_sup_');
     if (isSupportInstance) {
       await pool.query(
         `UPDATE leads SET last_message = $1, last_interaction = now(), archived = false, needs_human = true WHERE id = $2`,
@@ -6204,7 +6681,7 @@ app.post('/api/leads/:leadId/reset', auth, async (req, res) => {
        SET stage = 'NOVO', natv_username = NULL, natv_password = NULL, chosen_app = NULL,
            email = NULL, hd_player_mac = NULL, followup_step = 0, needs_human = false,
            thinking_after_test = false, thinking_followup_sent = false, thinking_marked_at = NULL,
-           test_ending_alert_sent = false, test_ended_alert_sent = false
+           test_checkin_15m_sent = false, test_ending_alert_sent = false, test_ended_alert_sent = false
        WHERE id = $1 AND reseller_id = $2`,
       [req.params.leadId, req.user.id]
     );
@@ -6230,7 +6707,7 @@ app.delete('/api/leads/:leadId', auth, async (req, res) => {
   }
 });
 
-// Gerar Teste pelo Painel (Gaveta do Lead)
+// Gerar Teste pelo Painel (Gaveta do Lead -> Sigma POST /customers)
 app.post('/api/leads/:leadId/generate-test', auth, async (req, res) => {
   try {
     const leadRes = await pool.query('SELECT * FROM leads WHERE id = $1 AND reseller_id = $2', [req.params.leadId, req.user.id]);
@@ -6239,57 +6716,27 @@ app.post('/api/leads/:leadId/generate-test', auth, async (req, res) => {
 
     const resRes = await pool.query('SELECT * FROM resellers WHERE id = $1', [req.user.id]);
     const reseller = resRes.rows[0];
-    if (!reseller?.natv_api_key && !isNotifiqueReseller(reseller)) {
-      return res.status(400).json({ error: 'Revendedor sem chave NATV/Notifique configurada.' });
+    if (!getSigmaTokenForReseller(reseller) && !isNotifiqueReseller(reseller)) {
+      return res.status(400).json({ error: 'Revendedor sem Token da API Sigma configurado.' });
     }
 
-    let natvUser = {};
-    if (isNotifiqueReseller(reseller)) {
-      const ntTest = await createTestViaNotifique(reseller, lead);
-      if (!ntTest.ok || !ntTest.username) {
-        return res.status(400).json({ error: ntTest.error || 'Erro ao gerar teste no Gestor Notifique.' });
-      }
-      natvUser = { username: ntTest.username, password: ntTest.password || '', domain: ntTest.domain || '' };
-    } else {
-      const clientPhone = String(lead.phone || '').replace(/@.*$/, '').replace(/\D/g, '');
-      const natvRes = await fetch('https://revenda.pixbot.link/user', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${reseller.natv_api_key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ minutes: '60', ...(clientPhone ? { username: clientPhone } : {}) }),
-      });
-      natvUser = await natvRes.json().catch(() => ({}));
+    const emailToUse = isValidEmail(lead.email)
+      ? lead.email
+      : isValidEmail(req.body?.email)
+        ? String(req.body.email).trim().toLowerCase()
+        : `teste.${Date.now()}@painel.com`;
 
-      if (!natvRes.ok || !natvUser.username) {
-        return res.status(400).json({ error: natvUser.message || 'Erro ao gerar teste na NATV.' });
-      }
-    }
-
-    await pool.query(
-      `UPDATE leads
-       SET stage = 'TESTE',
-           natv_username = $1,
-           natv_password = $2,
-           natv_domain = COALESCE($3, natv_domain),
-           followup_step = 0,
-           test_created_at = now(),
-           test_ending_alert_sent = false,
-           test_ended_alert_sent = false,
-           thinking_after_test = false,
-           thinking_followup_sent = false,
-           thinking_marked_at = NULL
-       WHERE id = $4`,
-      [natvUser.username, natvUser.password || null, natvUser.domain || null, lead.id]
-    );
-
-    if (String(lead.chosen_app || '').toUpperCase().replace(/\s+/g, '').includes('MAXPLAYER') && reseller.maxplayer_token) {
-      await syncUserToMaxPlayer(reseller, lead, natvUser);
+    const created = await createNatvTestForLead(reseller, lead, emailToUse, true);
+    if (!created.ok) {
+      return res.status(400).json({ error: created.error || 'Erro ao gerar teste no Sigma.' });
     }
 
     res.json({
       success: true,
-      usuario: natvUser.username,
-      senha: natvUser.password || '',
-      dominio: natvUser.domain || '',
+      customer_id: created.customer_id || null,
+      usuario: created.usuario,
+      senha: created.senha || '',
+      dominio: created.dominio || '',
     });
   } catch (err) {
     console.error('❌ [ERRO /generate-test]:', err.message);
@@ -6297,103 +6744,113 @@ app.post('/api/leads/:leadId/generate-test', auth, async (req, res) => {
   }
 });
 
-// Adicionar Tempo ao Teste (+1h, +3h, +6h)
+// Adicionar Dias de Cortesia (Sigma POST /customers/{customer}/courtesy-days, scope: customers.courtesy-days)
 app.post('/api/leads/:leadId/add-time', auth, async (req, res) => {
-  const hours = Math.min(Math.max(Number(req.body?.hours) || 1, 1), 6);
+  const days = Math.min(Math.max(Number(req.body?.days) || Math.ceil((Number(req.body?.hours) || 24) / 24), 1), 365);
   try {
     const leadRes = await pool.query('SELECT * FROM leads WHERE id = $1 AND reseller_id = $2', [req.params.leadId, req.user.id]);
     const lead = leadRes.rows[0];
-    if (!lead || !lead.natv_username) {
-      return res.status(400).json({ error: 'Lead ainda não possui usuário NATV gerado.' });
+    if (!lead || (!lead.sigma_customer_id && !lead.natv_username)) {
+      return res.status(400).json({ error: 'Lead ainda não possui usuário Sigma gerado.' });
     }
 
-    const resRes = await pool.query('SELECT natv_api_key FROM resellers WHERE id = $1', [req.user.id]);
+    const resRes = await pool.query('SELECT * FROM resellers WHERE id = $1', [req.user.id]);
     const reseller = resRes.rows[0];
-    if (!reseller?.natv_api_key) {
-      return res.status(400).json({ error: 'Chave NATV não configurada.' });
-    }
-
-    const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-    let natvRes = await fetch(`${baseUrl}/user/extend_test`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${reseller.natv_api_key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ username: lead.natv_username, hours }),
-    });
-
-    if (!natvRes.ok && natvRes.status === 404) {
-      natvRes = await fetch(`${baseUrl}/user/extension`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${reseller.natv_api_key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ username: lead.natv_username, hours }),
+    if (!getSigmaTokenForReseller(reseller)) {
+      return res.status(400).json({
+        error: isNotifiqueReseller(reseller)
+          ? 'Dias de cortesia automático via API requer Token da Reseller API do Sigma. Para contas Notifique, ajuste o vencimento direto no painel.'
+          : 'Token da API Sigma não configurado.',
       });
     }
 
-    if (!natvRes.ok) {
-      const errBody = await natvRes.text().catch(() => '');
-      console.error('❌ [NATV EXTENSION]:', natvRes.status, errBody);
-      return res.status(400).json({ error: 'A API NATV recusou a extensão de tempo para este usuário.' });
+    const sigma = getSigmaClientForReseller(reseller);
+    let customerId = lead.sigma_customer_id;
+    if (!customerId && lead.natv_username) {
+      const found = await sigma.findCustomerByUsername(lead.natv_username);
+      customerId = found?.id || null;
+    }
+    if (!customerId) {
+      return res.status(404).json({ error: 'Usuário não encontrado no painel Sigma.' });
     }
 
-    res.json({ success: true, message: `+${hours}h adicionadas com sucesso!` });
+    await sigma.addCourtesyDays(customerId, days);
+    res.json({ success: true, message: `+${days} dia(s) de cortesia adicionado(s) com sucesso no Sigma!` });
   } catch (err) {
-    console.error('❌ [ERRO /add-time]:', err.message);
-    res.status(500).json({ error: 'Erro interno ao adicionar tempo' });
+    console.error('❌ [ERRO /add-time SIGMA]:', err.message);
+    const status = err instanceof SigmaApiError && [400, 401, 403, 404, 422, 429].includes(err.status) ? err.status : 500;
+    res.status(status).json({ error: err.message || 'Erro ao adicionar cortesia no Sigma' });
   }
 });
 
 // ==========================================
-// 8. CLIENTES NATV & TABELAS (COM ÍNDICES DE ALTA ESCALA + COLUNA E-MAIL)
+// 8. CLIENTES SIGMA & TABELAS (COM ÍNDICES DE ALTA ESCALA + COLUNA E-MAIL)
 // ==========================================
 const natvClientsCache = new Map();
 
-app.get('/api/natv/clients', auth, async (req, res) => {
+async function handleListSigmaClients(req, res) {
   const userId = req.user.id;
   const cached = natvClientsCache.get(userId);
   if (cached && Date.now() - cached.ts < 65000) return res.json(cached.payload);
 
   try {
-    const r = await pool.query('SELECT name, natv_api_key FROM resellers WHERE id = $1', [userId]);
-    const natvKey = r.rows[0]?.natv_api_key;
-    const resellerName = String(r.rows[0]?.name || '').trim().toLowerCase();
-    if (!natvKey) return res.status(400).json({ error: 'Chave NATV não configurada' });
+    const r = await pool.query('SELECT * FROM resellers WHERE id = $1', [userId]);
+    const reseller = r.rows[0];
+    const hasSigma = Boolean(getSigmaTokenForReseller(reseller));
+    const hasNotifique = isNotifiqueReseller(reseller);
 
-    const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-    const response = await fetch(`${baseUrl}/report/allusers`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${natvKey}`, 'Content-Type': 'application/json' },
-    });
-    if (!response.ok) return res.status(400).json({ error: 'Erro ao consultar NATV' });
+    if (!hasSigma && !hasNotifique) {
+      return res.status(400).json({ error: 'Token Sigma ou Chave Notifique não configurado' });
+    }
 
-    const raw = await response.json();
-    const list = Array.isArray(raw) ? raw : (raw.data || raw.users || raw.clients || []);
+    let activeClients = [];
+    let source = 'sigma';
 
-    const activeClients = list
-      .filter((c) => {
-        const isAtivo = String(c.t || '').trim().toLowerCase() === 'ativo';
-        const dono = String(c.r || '').trim().toLowerCase();
-        const isMeu = !resellerName || !dono || dono === resellerName;
-        return isAtivo && isMeu;
-      })
-      .map((c, idx) => ({
-        id: String(c.i ?? idx),
-        username: String(c.u ?? 'Cliente'),
-        name: String(c.n || c.u || 'Cliente'),
-        exp_date: c.e ?? null,
+    if (hasNotifique && !hasSigma) {
+      source = 'notifique';
+      const ntList = await listNotifiqueClients(reseller.gestor_token);
+      activeClients = ntList
+        .filter((c) => {
+          const st = String(c.status || c.situacao || '').trim().toUpperCase();
+          const expMs = parseNotifiqueDateMs(c.vencimento || c.data_vencimento || c.expires_at);
+          if (st.includes('INATIV') || st.includes('BLOQ') || st.includes('VENC') || st === 'EXPIRED') return false;
+          if (!Number.isNaN(expMs) && expMs < Date.now()) return false;
+          return true;
+        })
+        .map((c, idx) => ({
+          id: String(c.id || c.id_banco || c.idBanco || idx),
+          username: String(c.login || c.usuario || c.username || 'Cliente'),
+          name: String(c.nome || c.name || c.login || c.usuario || 'Cliente'),
+          exp_date: c.vencimento || c.data_vencimento || c.expires_at || null,
+          connections: Number(c.telas || c.conexoes || c.connections || 1) || 1,
+          server: c.servidor || c.nome_servidor || null,
+          package: c.plano || c.pacote || null,
+        }));
+    } else {
+      const sigma = getSigmaClientForReseller(reseller);
+      const list = await sigma.listAllActiveCustomers();
+      activeClients = list.map((c, idx) => ({
+        id: String(c.id ?? idx),
+        username: String(c.username ?? 'Cliente'),
+        name: String(c.name || c.username || 'Cliente'),
+        exp_date: c.expires_at ?? null,
+        connections: Number(c.connections || 1),
+        server: c.server || null,
+        package: c.package || null,
       }));
+    }
 
-    const payload = { total_active: activeClients.length, clients: activeClients };
+    const payload = { total_active: activeClients.length, clients: activeClients, source };
     natvClientsCache.set(userId, { ts: Date.now(), payload });
     res.json(payload);
-  } catch {
-    res.status(500).json({ error: 'Erro interno' });
+  } catch (err) {
+    const status = err instanceof SigmaApiError && [401, 402, 403, 429].includes(err.status) ? err.status : 500;
+    res.status(status).json({ error: err.message || 'Erro ao consultar clientes no Sigma' });
   }
-});
+}
+
+app.get('/api/natv/clients', auth, handleListSigmaClients);
+app.get('/api/sigma/clients', auth, handleListSigmaClients);
 
 async function initFollowupColumns() {
   try {
@@ -6412,10 +6869,14 @@ async function initFollowupColumns() {
       ADD COLUMN IF NOT EXISTS thinking_after_test BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS thinking_followup_sent BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS thinking_marked_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS test_checkin_15m_sent BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS test_ending_alert_sent BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS test_ended_alert_sent BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS archived BOOLEAN DEFAULT FALSE,
-      ADD COLUMN IF NOT EXISTS last_client_message_at TIMESTAMPTZ;
+      ADD COLUMN IF NOT EXISTS last_client_message_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS sigma_customer_id TEXT,
+      ADD COLUMN IF NOT EXISTS sigma_server_id TEXT,
+      ADD COLUMN IF NOT EXISTS sigma_package_id TEXT;
     `);
 
     // Backfill único de last_client_message_at usando a última mensagem real enviada pelo cliente
@@ -6443,7 +6904,10 @@ async function initFollowupColumns() {
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS maxplayer_token TEXT;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS support_whatsapp TEXT;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS custom_apps JSONB;`);
-    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS bot_name TEXT DEFAULT 'José';`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS bot_name TEXT DEFAULT 'Sérgio';`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS sigma_server_id TEXT;`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS sigma_trial_package_id TEXT;`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS sigma_paid_packages JSONB;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS custom_prices JSONB;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS promo_prices JSONB;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS promo_active BOOLEAN DEFAULT FALSE;`);
@@ -6481,6 +6945,45 @@ async function initFollowupColumns() {
       ADD COLUMN IF NOT EXISTS screens INTEGER DEFAULT 1,
       ADD COLUMN IF NOT EXISTS credits_used NUMERIC(10,2) DEFAULT 0,
       ADD COLUMN IF NOT EXISTS plan_label TEXT;
+    `);
+
+    // Garante fuso horário (TIMESTAMPTZ) nas colunas de data para não vazar vendas entre dias (UTC vs Brasília)
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'processed_payments'
+            AND column_name = 'created_at'
+            AND data_type = 'timestamp without time zone'
+        ) THEN
+          ALTER TABLE processed_payments
+            ALTER COLUMN created_at TYPE TIMESTAMPTZ
+            USING created_at AT TIME ZONE 'UTC';
+        END IF;
+
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'leads'
+            AND column_name = 'test_created_at'
+            AND data_type = 'timestamp without time zone'
+        ) THEN
+          ALTER TABLE leads
+            ALTER COLUMN test_created_at TYPE TIMESTAMPTZ
+            USING test_created_at AT TIME ZONE 'UTC';
+        END IF;
+
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'leads'
+            AND column_name = 'created_at'
+            AND data_type = 'timestamp without time zone'
+        ) THEN
+          ALTER TABLE leads
+            ALTER COLUMN created_at TYPE TIMESTAMPTZ
+            USING created_at AT TIME ZONE 'UTC';
+        END IF;
+      END $$;
     `);
 
     await pool.query(`
@@ -6540,7 +7043,7 @@ setTimeout(runAutoArchiveOldLeads, 10000);
 setInterval(runAutoArchiveOldLeads, 60 * 60 * 1000);
 
 // ==========================================
-// 9. ROBÔ DE FOLLOW-UP AUTOMÁTICO DE VENDAS + AVISOS DE FIM DE TESTE (45 MIN E 60 MIN)
+// 9. ROBÔ DE FOLLOW-UP AUTOMÁTICO DE VENDAS + AVISOS DE TESTE (15 MIN, 45 MIN E 60 MIN)
 // ==========================================
 function isWithinBrazilBusinessHours() {
   const hourStr = new Intl.DateTimeFormat('en-GB', {
@@ -6554,7 +7057,7 @@ function isWithinBrazilBusinessHours() {
 
 let testEndingCheckRunning = false;
 
-// Dispara 2 avisos: (1) faltando 15 min (45 min) e (2) no fim do teste (60 min)
+// Dispara 3 contatos durante o teste: (0) check-in após 15 min, (1) faltando 15 min (45 min) e (2) fim do teste (60 min)
 async function runTestEndingCallToAction() {
   if (testEndingCheckRunning) return;
   testEndingCheckRunning = true;
@@ -6573,6 +7076,53 @@ async function runTestEndingCallToAction() {
         reseller.promo_active && mensalEffective && mensalEffective !== mensalNormal
           ? `R$ ${formatBRL(mensalEffective)} (promoção, de R$ ${formatBRL(mensalNormal)})`
           : `R$ ${formatBRL(mensalNormal)}`;
+
+      // 0) CHECK-IN 15 MINUTOS APÓS O INÍCIO DO TESTE (entre 15 e 30 min)
+      const checkin15Res = await pool.query(
+        `SELECT * FROM leads
+         WHERE reseller_id = $1
+           AND UPPER(COALESCE(stage, '')) = 'TESTE'
+           AND COALESCE(test_checkin_15m_sent, false) = false
+           AND COALESCE(thinking_after_test, false) = false
+           AND COALESCE(needs_human, false) = false
+           AND phone IS NOT NULL
+           AND test_created_at IS NOT NULL
+           AND test_created_at <= NOW() - INTERVAL '15 minutes'
+           AND test_created_at > NOW() - INTERVAL '30 minutes'
+         ORDER BY test_created_at ASC
+         LIMIT 15`,
+        [reseller.id]
+      );
+
+      for (const lead of checkin15Res.rows) {
+        const instanceName = await resolveSalesInstanceName(reseller.id, lead.instance_name);
+        if (!instanceName) continue;
+
+        const firstName =
+          lead.name && String(lead.name).trim().toLowerCase() !== 'cliente'
+            ? String(lead.name).trim().split(/\s+/)[0]
+            : '';
+
+        const checkinMsg =
+          `Oi${firstName ? `, ${firstName}` : ''}! 😊 Passando rapidinho pra saber se está tudo ok aí no teste — conseguiu abrir direitinho e está achando tudo que queria assistir? Se não encontrar algum filme, série ou canal, me fala o nome que eu procuro aqui pra você! 📺`;
+
+        const fallbackJid = isPhoneJid(lead.phone) ? phoneToLidCache.get(lead.phone)?.jid || '' : '';
+        const sent = await sendWhatsAppWithFallback(instanceName, lead.phone, fallbackJid, checkinMsg);
+        if (sent.ok) {
+          await pool.query(
+            `UPDATE leads SET test_checkin_15m_sent = true, last_message = $1, last_interaction = NOW() WHERE id = $2`,
+            [checkinMsg, lead.id]
+          ).catch(() => {});
+          await pool.query(
+            `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
+            [lead.id, checkinMsg]
+          ).catch(() => {});
+          console.log(`👋 [CHECK-IN 15 MIN TESTE] Enviado para ${sent.deliveredTo || lead.phone} (lead ${lead.id})`);
+        } else {
+          console.warn(`⚠️ [CHECK-IN 15 MIN TESTE] Falha ao enviar para ${lead.phone} via ${instanceName}`);
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
 
       // 1) AVISO FALTANDO 15 MINUTOS (entre 45 e 59 min)
       const endingSoonRes = await pool.query(
@@ -6735,7 +7285,7 @@ async function runSalesFollowup() {
          FROM leads l
          WHERE l.reseller_id = $1
            AND COALESCE(l.archived, false) = false
-           AND COALESCE(l.instance_name, '') NOT LIKE 'jose_sup_%'
+           AND COALESCE(l.instance_name, '') NOT LIKE 'sigma_sup_%'
            AND COALESCE(UPPER(l.stage), '') <> 'ATIVO'
            AND COALESCE(l.needs_human, false) = false
            AND COALESCE(l.thinking_after_test, false) = true
@@ -6813,7 +7363,7 @@ async function runSalesFollowup() {
          FROM leads l
          WHERE l.reseller_id = $1
            AND COALESCE(l.archived, false) = false
-           AND COALESCE(l.instance_name, '') NOT LIKE 'jose_sup_%'
+           AND COALESCE(l.instance_name, '') NOT LIKE 'sigma_sup_%'
            AND COALESCE(UPPER(l.stage), '') <> 'ATIVO'
            AND COALESCE(l.needs_human, false) = false
            AND COALESCE(l.thinking_after_test, false) = false
@@ -7167,32 +7717,45 @@ app.post('/api/gestor/cobrar-cliente', auth, async (req, res) => {
   }
 });
 
-// 10.4 Sincronizar APENAS clientes com plano ATIVO da NATV (mantém exatamente os ativos e limpa excedentes)
+// 10.4 Sincronizar APENAS clientes com plano ATIVO do Sigma (GET /customers?status=ACTIVE&is_trial=NO)
 app.post('/api/gestor/sincronizar', auth, async (req, res) => {
-  console.log('🔄 [SYNC GESTOR] Iniciado para reseller:', req.user.id);
+  console.log('🔄 [SYNC GESTOR SIGMA] Iniciado para reseller:', req.user.id);
   try {
-    const r = await pool.query('SELECT name, natv_api_key FROM resellers WHERE id = $1', [req.user.id]);
-    const natvKey = r.rows[0]?.natv_api_key;
-    const resellerName = String(r.rows[0]?.name || '').trim().toLowerCase();
-    if (!natvKey) return res.status(400).json({ error: 'Chave NATV não configurada.' });
+    const r = await pool.query('SELECT * FROM resellers WHERE id = $1', [req.user.id]);
+    const reseller = r.rows[0];
+    const hasSigma = Boolean(getSigmaTokenForReseller(reseller));
+    const hasNotifique = isNotifiqueReseller(reseller);
 
-    const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-    const natvRes = await fetch(`${baseUrl}/report/allusers`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${natvKey}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(15000),
-    });
-
-    console.log('📡 [SYNC GESTOR] Status NATV:', natvRes.status);
-    if (!natvRes.ok) {
-      return res.status(400).json({
-        error: `Painel NATV indisponível (status ${natvRes.status}). Aguarde 1 minuto e tente novamente.`,
-      });
+    if (!hasSigma && !hasNotifique) {
+      return res.status(400).json({ error: 'Token da API Sigma ou Chave Notifique não configurado.' });
     }
 
-    const raw = await natvRes.json().catch(() => []);
-    const list = Array.isArray(raw) ? raw : raw.data || raw.users || raw.clients || [];
-    console.log('📦 [SYNC GESTOR] Total recebido da NATV:', list.length);
+    let list = [];
+    let sourceLabel = 'Sigma';
+
+    if (hasNotifique && !hasSigma) {
+      sourceLabel = 'Notifique';
+      const ntList = await listNotifiqueClients(reseller.gestor_token);
+      list = ntList
+        .filter((c) => {
+          const st = String(c.status || c.situacao || '').trim().toUpperCase();
+          const expMs = parseNotifiqueDateMs(c.vencimento || c.data_vencimento || c.expires_at);
+          if (st.includes('INATIV') || st.includes('BLOQ') || st.includes('VENC') || st === 'EXPIRED') return false;
+          if (!Number.isNaN(expMs) && expMs < Date.now()) return false;
+          return true;
+        })
+        .map((c) => ({
+          username: String(c.login || c.usuario || c.username || '').trim(),
+          name: String(c.nome || c.name || '').trim() || null,
+          whatsapp: c.whats || c.whatsapp || c.telefone || '',
+          connections: Number(c.telas || c.conexoes || c.connections || 1) || 1,
+          expires_at: c.vencimento || c.data_vencimento || c.expires_at || null,
+        }));
+    } else {
+      const sigma = getSigmaClientForReseller(reseller);
+      list = await sigma.listAllActiveCustomers();
+    }
+    console.log(`📦 [SYNC GESTOR ${sourceLabel.toUpperCase()}] Total ativos recebidos:`, list.length);
 
     const leadsRes = await pool.query(
       'SELECT phone, name, natv_username FROM leads WHERE reseller_id = $1 AND natv_username IS NOT NULL',
@@ -7208,18 +7771,12 @@ app.post('/api/gestor/sincronizar', auth, async (req, res) => {
     let linked = 0;
 
     for (const c of list) {
-      const username = String(c.u || '').trim();
+      const username = String(c.username || '').trim();
       if (!username) continue;
-      const dono = String(c.r || '').trim().toLowerCase();
-      if (resellerName && dono && dono !== resellerName) continue;
-
-      const isAtivo = String(c.t || '').trim().toLowerCase() === 'ativo';
-      if (!isAtivo) continue;
-
       activeUsernames.push(username.toLowerCase());
 
       const lead = leadMap.get(username.toLowerCase());
-      const jid = normalizeWhatsappJid(lead?.phone) || normalizeWhatsappJid(username);
+      const jid = normalizeWhatsappJid(c.whatsapp) || normalizeWhatsappJid(lead?.phone) || normalizeWhatsappJid(username);
       const status = jid ? 'AUTOMATICO' : 'PENDENTE';
       if (jid) linked++;
 
@@ -7238,15 +7795,14 @@ app.post('/api/gestor/sincronizar', auth, async (req, res) => {
           username,
           jid,
           status,
-          lead?.name || (c.n && c.n !== username ? c.n : null),
-          Number(c.c || 1),
-          c.e || null,
+          lead?.name || (c.name && c.name !== username ? c.name : null),
+          Number(c.connections || 1),
+          c.expires_at || null,
         ]
       );
       synced++;
     }
 
-    // Mantém no Gestor José exatamente os clientes ativos da NATV (remove excluídos e duplicados órfãos)
     if (activeUsernames.length > 0) {
       await pool.query(
         `DELETE FROM gestor_clients
@@ -7255,14 +7811,14 @@ app.post('/api/gestor/sincronizar', auth, async (req, res) => {
       );
     }
 
-    console.log(`✅ [SYNC GESTOR] Concluído: ${synced} ativos (${linked} vinculados).`);
+    console.log(`✅ [SYNC GESTOR SIGMA] Concluído: ${synced} ativos (${linked} vinculados).`);
     res.json({
       success: true,
-      message: `${synced} cliente(s) ATIVOS sincronizados da NATV (${linked} com WhatsApp vinculado).`,
+      message: `${synced} cliente(s) ATIVOS sincronizados do ${sourceLabel} (${linked} com WhatsApp vinculado).`,
     });
   } catch (err) {
-    console.error('❌ [POST /api/gestor/sincronizar]:', err.message, err.cause || '');
-    res.status(500).json({ error: 'Erro ao sincronizar clientes com a NATV.' });
+    console.error('❌ [POST /api/gestor/sincronizar SIGMA]:', err.message);
+    res.status(500).json({ error: err.message || 'Erro ao sincronizar clientes com o Sigma.' });
   }
 });
 
@@ -7516,8 +8072,6 @@ async function runRenewalFollowup() {
          AND TRIM(natv_api_key) <> ''`
     );
 
-    const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
-
     for (const reseller of resellersRes.rows) {
       if (!canUseBot(reseller)) continue;
       if (reseller.gestor_provider && reseller.gestor_provider !== 'native') continue;
@@ -7535,19 +8089,19 @@ async function runRenewalFollowup() {
       const instanceName = instRes.rows[0]?.instance_name;
       if (!instanceName) continue;
 
-      const natvRes = await fetch(`${baseUrl}/report/allusers`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${reseller.natv_api_key}`, 'Content-Type': 'application/json' },
-      }).catch(() => null);
-      if (!natvRes || !natvRes.ok) continue;
+      let sigmaList = [];
+      try {
+        const sigma = getSigmaClientForReseller(reseller);
+        sigmaList = await sigma.listAllCustomers({ is_trial: 'NO' });
+      } catch {
+        continue;
+      }
 
-      const raw = await natvRes.json().catch(() => []);
-      const natvList = Array.isArray(raw) ? raw : raw.data || raw.users || raw.clients || [];
       const mensalVal = formatBRL(getEffectivePlanPrice(reseller, 1, 1) || 29.9);
 
-      for (const c of natvList) {
-        if (!c?.u || !c?.e) continue;
-        const expMs = Date.parse(String(c.e).replace(' ', 'T'));
+      for (const c of sigmaList) {
+        if (!c?.username || !c?.expires_at) continue;
+        const expMs = Date.parse(c.expires_at);
         if (Number.isNaN(expMs)) continue;
 
         const diffDays = Math.floor((expMs - Date.now()) / (24 * 60 * 60 * 1000));
@@ -7560,13 +8114,12 @@ async function runRenewalFollowup() {
 
         const gcRes = await pool.query(
           `SELECT * FROM gestor_clients WHERE reseller_id = $1 AND LOWER(natv_username) = LOWER($2) LIMIT 1`,
-          [reseller.id, String(c.u).trim()]
+          [reseller.id, String(c.username).trim()]
         );
         const gc = gcRes.rows[0];
         if (!gc?.whatsapp_jns || gc.auto_renew_alert === false) continue;
-        if (gc.renewal_last_exp === String(c.e) && gc.renewal_stage === stageKey) continue;
+        if (gc.renewal_last_exp === String(c.expires_at) && gc.renewal_stage === stageKey) continue;
 
-        // Prioriza a mensagem exclusiva designada para este cliente, se existir
         const exclusiveTpl =
           gc.custom_billing_text ||
           (gc.custom_billing_id
@@ -7577,12 +8130,12 @@ async function runRenewalFollowup() {
 
         const expBr = new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo' }).format(new Date(expMs));
         const msg = renderGestorTemplate(template, {
-          nome: gc.client_name || c.n || 'Cliente',
-          usuario: c.u,
+          nome: gc.client_name || c.name || 'Cliente',
+          usuario: c.username,
           vencimento: expBr,
-          plano: gc.plan_name || 'Plano Mensal',
+          plano: gc.plan_name || c.package || 'Plano Mensal',
           valor: gc.plan_price ? formatBRL(gc.plan_price) : mensalVal,
-          telas: gc.screens || Number(c.c || 1),
+          telas: gc.screens || Number(c.connections || 1),
         });
 
         const sent = await sendWhatsAppText(instanceName, gc.whatsapp_jns, msg);
@@ -7590,7 +8143,7 @@ async function runRenewalFollowup() {
 
         await pool.query(
           `UPDATE gestor_clients SET renewal_last_exp = $1, renewal_stage = $2, exp_date = $1, updated_at = NOW() WHERE id = $3`,
-          [String(c.e), stageKey, gc.id]
+          [String(c.expires_at), stageKey, gc.id]
         );
         await new Promise((r) => setTimeout(r, 3000));
       }
@@ -7953,13 +8506,13 @@ async function notifyResellersNatvStatus(isDown, detail = '') {
       const instanceName = instRes.rows[0]?.instance_name;
       if (!instanceName) continue;
 
-      const botLabel = reseller.bot_name || 'José';
+      const botLabel = reseller.bot_name || DEFAULT_BOT_NAME;
       const msg = isDown
-        ? `🚨 *Aviso: Servidor NATV Fora do Ar*\n\n` +
-          `Detectamos instabilidade no servidor/API da NATV às *${horaBr}* (${detail || 'sem resposta'}).\n\n` +
-          `O *${botLabel}* continua respondendo seus clientes, mas novos testes e ativações automáticas dependem do retorno da NATV. Assim que normalizar eu te aviso aqui! 🔄`
-        : `✅ *Servidor NATV Normalizado!*\n\n` +
-          `A conexão com a API da NATV voltou ao normal às *${horaBr}*.\n\n` +
+        ? `🚨 *Aviso: Painel Sigma Fora do Ar*\n\n` +
+          `Detectamos instabilidade no servidor/API do Sigma às *${horaBr}* (${detail || 'sem resposta'}).\n\n` +
+          `O *${botLabel}* continua respondendo seus clientes, mas novos testes e ativações automáticas dependem do retorno do Sigma. Assim que normalizar eu te aviso aqui! 🔄`
+        : `✅ *Painel Sigma Normalizado!*\n\n` +
+          `A conexão com a API do Sigma voltou ao normal às *${horaBr}*.\n\n` +
           `Os testes e ativações automáticas do *${botLabel}* já estão funcionando normalmente! 🚀`;
 
       const sent = await sendWhatsAppText(instanceName, supportNumber, msg);
@@ -7972,24 +8525,26 @@ async function notifyResellersNatvStatus(isDown, detail = '') {
 }
 
 async function checkNatvServerHealth() {
-  const baseUrl = (process.env.NATV_API_URL || 'https://revenda.pixbot.link').replace(/\/$/, '');
+  if (!process.env.SIGMA_API_TOKEN) return;
   let downNow = false;
   let reason = '';
 
   try {
-    const res = await fetchWithTimeout(baseUrl, { method: 'GET' }, 10000);
-    if (res.status >= 500) {
-      downNow = true;
-      reason = `Erro HTTP ${res.status}`;
-    }
+    const sigma = createSigmaClient({ token: process.env.SIGMA_API_TOKEN, baseUrl: SIGMA_API_BASE_URL, maxGetRetries: 0 });
+    await sigma.getMe();
   } catch (err) {
-    downNow = true;
-    reason = err.name === 'AbortError' ? 'Timeout (+10s sem resposta)' : 'Falha de conexão';
+    if (err instanceof SigmaApiError && (err.status >= 500 || err.status === 504)) {
+      downNow = true;
+      reason = `Erro HTTP ${err.status}`;
+    } else if (!(err instanceof SigmaApiError)) {
+      downNow = true;
+      reason = 'Falha de conexão';
+    }
   }
 
   if (downNow) {
     natvOutageState.consecutiveFails += 1;
-    console.warn(`⚠️ [MONITOR NATV] Falha ${natvOutageState.consecutiveFails}/2 (${reason})`);
+    console.warn(`⚠️ [MONITOR SIGMA] Falha ${natvOutageState.consecutiveFails}/2 (${reason})`);
 
     if (!natvOutageState.isDown && natvOutageState.consecutiveFails >= 2) {
       natvOutageState.isDown = true;
@@ -7998,7 +8553,7 @@ async function checkNatvServerHealth() {
     }
   } else {
     if (natvOutageState.isDown) {
-      console.log('✅ [MONITOR NATV] Servidor NATV voltou ao ar!');
+      console.log('✅ [MONITOR SIGMA] Painel Sigma voltou ao ar!');
       natvOutageState.isDown = false;
       natvOutageState.consecutiveFails = 0;
       natvOutageState.downSince = null;
@@ -8009,7 +8564,7 @@ async function checkNatvServerHealth() {
   }
 }
 
-setInterval(checkNatvServerHealth, 2 * 60 * 1000);
+setInterval(checkNatvServerHealth, 5 * 60 * 1000);
 
 // ==========================================
 // 13.6 RANKING DE REVENDAS + PÁGINA SECRETA DO ADMIN
@@ -8040,17 +8595,24 @@ app.get('/api/ranking', auth, async (req, res) => {
       startDate = new Date('2020-01-01T00:00:00-03:00');
     }
 
+    const startIso = startDate.toISOString();
+    const endIso = endDate.toISOString();
+
     const result = await pool.query(
       `WITH sales_cte AS (
          SELECT reseller_id, COUNT(*)::int AS sales
          FROM processed_payments
-         WHERE lead_id IS NOT NULL AND created_at >= $1 AND created_at < $2
+         WHERE lead_id IS NOT NULL
+           AND payment_id NOT LIKE 'wallet_%'
+           AND created_at >= $1::timestamptz
+           AND created_at < $2::timestamptz
          GROUP BY reseller_id
        ),
        tests_cte AS (
          SELECT reseller_id, COUNT(*)::int AS tests
          FROM leads
-         WHERE test_created_at >= $1 AND test_created_at < $2
+         WHERE test_created_at >= $1::timestamptz
+           AND test_created_at < $2::timestamptz
          GROUP BY reseller_id
        )
        SELECT
@@ -8064,7 +8626,7 @@ app.get('/api/ranking', auth, async (req, res) => {
        WHERE COALESCE(s.sales, 0) > 0 OR COALESCE(t.tests, 0) > 0 OR r.id = $3
        ORDER BY COALESCE(s.sales, 0) DESC, COALESCE(t.tests, 0) DESC, r.name ASC
        LIMIT 50`,
-      [startDate, endDate, req.user.id]
+      [startIso, endIso, req.user.id]
     );
 
     const ranking = result.rows.map((row, idx) => {
@@ -8372,9 +8934,10 @@ app.get('/api/dre', auth, async (req, res) => {
            FROM processed_payments
            WHERE reseller_id = $1
              AND lead_id IS NOT NULL
-             AND created_at >= $2
-             AND created_at < $3`,
-          [req.user.id, startDate, endDate, fallbackPlanPrice]
+             AND payment_id NOT LIKE 'wallet_%'
+             AND created_at >= $2::timestamptz
+             AND created_at < $3::timestamptz`,
+          [req.user.id, startDate.toISOString(), endDate.toISOString(), fallbackPlanPrice]
         ),
         pool.query(
           `SELECT
@@ -8426,11 +8989,12 @@ app.get('/api/dre', auth, async (req, res) => {
            LEFT JOIN leads l ON l.id = pp.lead_id
            WHERE pp.reseller_id = $1
              AND pp.lead_id IS NOT NULL
-             AND pp.created_at >= $2
-             AND pp.created_at < $3
+             AND pp.payment_id NOT LIKE 'wallet_%'
+             AND pp.created_at >= $2::timestamptz
+             AND pp.created_at < $3::timestamptz
            ORDER BY pp.created_at DESC
            LIMIT 50`,
-          [req.user.id, startDate, endDate, fallbackPlanPrice]
+          [req.user.id, startDate.toISOString(), endDate.toISOString(), fallbackPlanPrice]
         ),
         pool.query(
           `SELECT id, category, amount, description, expense_date, created_at
@@ -8717,7 +9281,7 @@ async function runMissedMessagesSweep() {
             rememberLidMapping(rawJid, altJid);
           }
 
-                    if (key.fromMe) {
+          if (key.fromMe) {
             const fromMeText = extractIncomingText(unwrapMessageContainer(m), m);
             const isAutoGreeting =
               /^(oi|ol[áa])[\s!.,]*como podemos (te )?ajudar\??$/i.test(String(fromMeText || '').trim());
@@ -8877,4 +9441,4 @@ process.on('uncaughtException', (err) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`API do José rodando na porta ${PORT}`));
+app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
