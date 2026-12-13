@@ -9357,7 +9357,259 @@ app.post('/api/leads/recover-unanswered', auth, async (req, res) => {
     res.status(500).json({ error: 'Erro ao recuperar leads sem resposta.' });
   }
 });
+// ==========================================
+// NOVIDADES (VOD XTREAM + JOGOS DO DIA)
+// ==========================================
+const novidadesVodCache = { ts: 0, host: '', data: null };
+const novidadesJogosCache = { ts: 0, dateKey: '', data: null };
 
+function formatXtreamAddedDate(rawTs) {
+  const num = Number(rawTs);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const ms = num > 1e12 ? num : num * 1000;
+  try {
+    return new Intl.DateTimeFormat('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).format(new Date(ms));
+  } catch {
+    return '';
+  }
+}
+
+app.get('/api/novidades/vod', auth, async (req, res) => {
+  try {
+    const effectiveHost = process.env.XTREAM_HOST || '';
+    const effectiveUser = process.env.XTREAM_USER || process.env.NATV_CATALOG_USER || '';
+    const effectivePass = process.env.XTREAM_PASS || process.env.NATV_CATALOG_PASS || '';
+
+    if (!effectiveHost || !effectiveUser || !effectivePass) {
+      return res.json({
+        filmes: [],
+        series: [],
+        top10_filmes: [],
+        top10_series: [],
+        error: 'Credenciais Xtream não configuradas.',
+      });
+    }
+
+    const hasHttps = /^https:\/\//i.test(String(effectiveHost));
+    const proto = hasHttps ? 'https' : 'http';
+    const cleanHost = String(effectiveHost)
+      .replace(/^https?:\/\//i, '')
+      .replace(/^xc:\/\//i, '')
+      .replace(/\/.*$/, '')
+      .trim();
+
+    if (
+      novidadesVodCache.data &&
+      novidadesVodCache.host === cleanHost &&
+      Date.now() - novidadesVodCache.ts < 60 * 60 * 1000 &&
+      req.query.force !== '1'
+    ) {
+      return res.json(novidadesVodCache.data);
+    }
+
+    const fetchXtream = async (action) => {
+      const url = `${proto}://${cleanHost}/player_api.php?username=${encodeURIComponent(
+        effectiveUser
+      )}&password=${encodeURIComponent(effectivePass)}&action=${action}`;
+      try {
+        const r = await fetchWithTimeout(
+          url,
+          {
+            method: 'GET',
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              Accept: 'application/json, text/plain, */*',
+            },
+          },
+          35000
+        );
+        if (!r.ok) {
+          console.warn(`⚠️ [XTREAM ${action}] HTTP ${r.status} em ${cleanHost}`);
+          return [];
+        }
+        const data = await r.json().catch(() => []);
+        console.log(`🎬 [XTREAM ${action}] Retornou ${Array.isArray(data) ? data.length : 0} itens`);
+        return Array.isArray(data) ? data : [];
+      } catch (err) {
+        console.error(`❌ [XTREAM ${action}] Falha em ${cleanHost}:`, err.message);
+        return [];
+      }
+    };
+
+    const [vodRaw, seriesRaw] = await Promise.all([
+      fetchXtream('get_vod_streams'),
+      fetchXtream('get_series'),
+    ]);
+
+    const mapVod = (item, idx) => {
+      const ts = Number(item.added || item.last_modified || 0);
+      const rating = Number(item.rating_5based || item.rating || 0);
+      return {
+        id: String(item.stream_id || item.series_id || idx),
+        title: String(item.name || item.title || '').trim(),
+        cover: String(item.stream_icon || item.cover || '').trim(),
+        added: formatXtreamAddedDate(ts),
+        rating: Number.isFinite(rating) ? rating : 0,
+        _ts: Number.isFinite(ts) ? ts : 0,
+      };
+    };
+
+    const filmesAll = vodRaw.map(mapVod).filter((i) => i.title);
+    const seriesAll = seriesRaw.map(mapVod).filter((i) => i.title);
+
+    const filmesRecentes = [...filmesAll]
+      .sort((a, b) => b._ts - a._ts)
+      .slice(0, 32)
+      .map(({ _ts, ...rest }) => rest);
+
+    const seriesRecentes = [...seriesAll]
+      .sort((a, b) => b._ts - a._ts)
+      .slice(0, 32)
+      .map(({ _ts, ...rest }) => rest);
+
+    const top10Filmes = [...filmesAll]
+      .sort((a, b) => b.rating - a.rating || b._ts - a._ts)
+      .slice(0, 10)
+      .map(({ _ts, ...rest }) => rest);
+
+    const top10Series = [...seriesAll]
+      .sort((a, b) => b.rating - a.rating || b._ts - a._ts)
+      .slice(0, 10)
+      .map(({ _ts, ...rest }) => rest);
+
+    const payload = {
+      filmes: filmesRecentes,
+      series: seriesRecentes,
+      top10_filmes: top10Filmes,
+      top10_series: top10Series,
+    };
+
+    if (filmesRecentes.length || seriesRecentes.length) {
+      novidadesVodCache.ts = Date.now();
+      novidadesVodCache.host = cleanHost;
+      novidadesVodCache.data = payload;
+    }
+
+    res.json(payload);
+  } catch (err) {
+    console.error('❌ [GET /api/novidades/vod]:', err.message);
+    res.status(500).json({ error: 'Erro ao carregar filmes e séries.' });
+  }
+});
+
+app.get('/api/novidades/jogos', auth, async (req, res) => {
+  try {
+    const now = new Date();
+    const dateBr = new Intl.DateTimeFormat('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).format(now);
+
+    const dateIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(now)
+      .replace(/-/g, '');
+
+    if (
+      novidadesJogosCache.data &&
+      novidadesJogosCache.dateKey === dateIso &&
+      Date.now() - novidadesJogosCache.ts < 15 * 60 * 1000 &&
+      req.query.force !== '1'
+    ) {
+      return res.json(novidadesJogosCache.data);
+    }
+
+    const leagues = [
+      { slug: 'bra.1', label: 'Brasileirão Série A' },
+      { slug: 'bra.2', label: 'Brasileirão Série B' },
+      { slug: 'bra.copa_do_brasil', label: 'Copa do Brasil' },
+      { slug: 'conmebol.libertadores', label: 'Libertadores' },
+      { slug: 'conmebol.sudamericana', label: 'Sul-Americana' },
+      { slug: 'uefa.champions', label: 'Champions League' },
+      { slug: 'eng.1', label: 'Premier League' },
+      { slug: 'esp.1', label: 'La Liga' },
+      { slug: 'ita.1', label: 'Serie A Italiana' },
+      { slug: 'ger.1', label: 'Bundesliga' },
+      { slug: 'fra.1', label: 'Ligue 1' },
+    ];
+
+    const results = await Promise.allSettled(
+      leagues.map(async (lg) => {
+        const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${lg.slug}/scoreboard?dates=${dateIso}`;
+        const r = await fetchWithTimeout(url, { method: 'GET' }, 7000);
+        if (!r.ok) return [];
+        const json = await r.json().catch(() => ({}));
+        const events = Array.isArray(json?.events) ? json.events : [];
+        return events.map((ev) => {
+          const comp = ev?.competitions?.[0] || {};
+          const competitors = Array.isArray(comp.competitors) ? comp.competitors : [];
+          const home =
+            competitors.find((c) => c.homeAway === 'home')?.team?.shortDisplayName ||
+            competitors[0]?.team?.displayName ||
+            'Mandante';
+          const away =
+            competitors.find((c) => c.homeAway === 'away')?.team?.shortDisplayName ||
+            competitors[1]?.team?.displayName ||
+            'Visitante';
+
+          const eventDate = ev.date ? new Date(ev.date) : null;
+          const timeBr =
+            eventDate && !Number.isNaN(eventDate.getTime())
+              ? new Intl.DateTimeFormat('pt-BR', {
+                  timeZone: 'America/Sao_Paulo',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: false,
+                }).format(eventDate)
+              : '--:--';
+
+          const broadcasts = Array.isArray(comp.broadcasts)
+            ? comp.broadcasts
+                .flatMap((b) => (Array.isArray(b.names) ? b.names : []))
+                .filter(Boolean)
+            : [];
+
+          return {
+            id: String(ev.id || `${lg.slug}-${home}-${away}`),
+            league: lg.label,
+            home,
+            away,
+            time: timeBr,
+            channels: broadcasts.length ? [...new Set(broadcasts)].join(', ') : '',
+            status: String(ev?.status?.type?.shortDetail || ev?.status?.type?.description || ''),
+            _sortTs: eventDate && !Number.isNaN(eventDate.getTime()) ? eventDate.getTime() : 0,
+          };
+        });
+      })
+    );
+
+    const jogos = results
+      .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+      .sort((a, b) => a._sortTs - b._sortTs)
+      .map(({ _sortTs, ...rest }) => rest);
+
+    const payload = { date: dateBr, jogos };
+    novidadesJogosCache.ts = Date.now();
+    novidadesJogosCache.dateKey = dateIso;
+    novidadesJogosCache.data = payload;
+
+    res.json(payload);
+  } catch (err) {
+    console.error('❌ [GET /api/novidades/jogos]:', err.message);
+    res.status(500).json({ error: 'Erro ao carregar jogos do dia.' });
+  }
+});
 // ==========================================
 // 14. BLINDAGEM CONTRA CRASH E INICIALIZAÇÃO DO SERVIDOR
 // ==========================================
