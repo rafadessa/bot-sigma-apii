@@ -112,6 +112,40 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const BASE_URL = (process.env.BASE_URL || 'https://bot-sergio-sigma-api.easypanel.host').replace(/\/$/, '');
 const DEFAULT_BOT_NAME = (process.env.DEFAULT_BOT_NAME || 'Sérgio').trim() || 'Sérgio';
 const SIGMA_API_BASE_URL = (process.env.SIGMA_API_BASE_URL || DEFAULT_SIGMA_BASE_URL).replace(/\/$/, '');
+const DEFAULT_HD_PLAYER_HOSTS = [
+  'http://bsinxx.cc',
+  'http://cp04.org',
+  'http://1l03.org',
+  'http://kx85.org',
+  'http://te10.org',
+  'http://yt41.org',
+];
+
+function normalizeSigmaApiBaseUrl(raw) {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return SIGMA_API_BASE_URL;
+  const withProto = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+  if (/\/api\/reseller-api\/v1$/i.test(withProto)) return withProto;
+  return `${withProto}/api/reseller-api/v1`;
+}
+
+function normalizeSigmaOrigin(raw) {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  const withProto = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+  return withProto.replace(/\/api\/reseller-api\/v1$/i, '');
+}
+
+function getSigmaBaseUrlForReseller(reseller) {
+  return normalizeSigmaApiBaseUrl(reseller?.sigma_base_url || '');
+}
+
+function isLifeSigmaReseller(reseller) {
+  const url = String(reseller?.sigma_base_url || '').toLowerCase();
+  const host = String(reseller?.hd_player_host || '').toLowerCase();
+  const appsStr = JSON.stringify(reseller?.custom_apps || {}).toUpperCase();
+  return url.includes('life.sigma.vin') || host.includes('bsinxx.cc') || appsStr.includes('BLACK PRO');
+}
 
 function getSigmaTokenForReseller(reseller) {
   // Isolamento multi-revendas: cada revendedor usa SOMENTE o próprio token Sigma salvo no banco.
@@ -122,7 +156,7 @@ function getSigmaTokenForReseller(reseller) {
 function getSigmaClientForReseller(reseller) {
   return createSigmaClient({
     token: getSigmaTokenForReseller(reseller),
-    baseUrl: SIGMA_API_BASE_URL,
+    baseUrl: getSigmaBaseUrlForReseller(reseller),
   });
 }
 
@@ -133,7 +167,8 @@ async function getSigmaContext(reseller, forceRefresh = false) {
   const token = getSigmaTokenForReseller(reseller);
   if (!token) throw new SigmaApiError('Token da API Sigma não configurado.', { status: 401 });
 
-  const cacheKey = `${reseller?.id || 'env'}:${token.slice(-8)}`;
+  const baseUrl = getSigmaBaseUrlForReseller(reseller);
+  const cacheKey = `${reseller?.id || 'env'}:${baseUrl}:${token.slice(-8)}`;
   const cached = sigmaCatalogCache.get(cacheKey);
   if (!forceRefresh && cached && Date.now() - cached.ts < 5 * 60 * 1000) {
     return cached.data;
@@ -419,15 +454,22 @@ const DEFAULT_APPS_CONFIG = {
 
 function getResellerApps(reseller, filterMaxPlayer = false) {
   const cfg = reseller?.custom_apps;
-  const raw =
-    cfg && typeof cfg === 'object'
-      ? {
-          samsung: Array.isArray(cfg.samsung) && cfg.samsung.length ? cfg.samsung : DEFAULT_APPS_CONFIG.samsung,
-          roku: Array.isArray(cfg.roku) && cfg.roku.length ? cfg.roku : DEFAULT_APPS_CONFIG.roku,
-          lg: Array.isArray(cfg.lg) && cfg.lg.length ? cfg.lg : DEFAULT_APPS_CONFIG.lg,
-          android: Array.isArray(cfg.android) && cfg.android.length ? cfg.android : DEFAULT_APPS_CONFIG.android,
-        }
-      : DEFAULT_APPS_CONFIG;
+  const pickList = (key, fallback = []) =>
+    cfg && typeof cfg === 'object' && Array.isArray(cfg[key]) && cfg[key].length
+      ? cfg[key]
+      : fallback;
+
+  const raw = {
+    samsung: pickList('samsung', DEFAULT_APPS_CONFIG.samsung),
+    roku: pickList('roku', DEFAULT_APPS_CONFIG.roku),
+    lg: pickList('lg', DEFAULT_APPS_CONFIG.lg),
+    android: pickList('android', DEFAULT_APPS_CONFIG.android),
+    vidaa: pickList('vidaa', []),
+    old_tvs: pickList('old_tvs', []),
+    firestick: pickList('firestick', []),
+    ios: pickList('ios', []),
+    pc_xbox: pickList('pc_xbox', []),
+  };
 
   if (!filterMaxPlayer || reseller?.maxplayer_token) return raw;
 
@@ -439,9 +481,13 @@ function getResellerApps(reseller, filterMaxPlayer = false) {
     roku: withoutMax(raw.roku),
     lg: withoutMax(raw.lg),
     android: withoutMax(raw.android),
+    vidaa: withoutMax(raw.vidaa),
+    old_tvs: withoutMax(raw.old_tvs),
+    firestick: withoutMax(raw.firestick),
+    ios: withoutMax(raw.ios),
+    pc_xbox: withoutMax(raw.pc_xbox),
   };
 }
-
 function auth(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Token não fornecido' });
@@ -484,6 +530,7 @@ app.post('/api/auth/login', async (req, res) => {
     res.json({
       token,
       user: {
+        sigma_base_url: user.sigma_base_url || '',
         id: user.id,
         name: user.name,
         email: user.email,
@@ -508,16 +555,21 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 async function handleSigmaTokenLogin(req, res) {
-  const rawKey = String(req.body?.sigma_api_token || req.body?.natv_api_key || '').trim();
+  const rawKey = String(
+    req.body?.sigma_token || req.body?.sigma_api_token || req.body?.natv_api_key || ''
+  ).trim();
+  const originUrl = normalizeSigmaOrigin(req.body?.sigma_base_url || '');
+  const apiBaseUrl = normalizeSigmaApiBaseUrl(originUrl);
+
   if (!rawKey) {
     return res.status(400).json({ error: 'Informe seu Token da API de Revenda do Sigma' });
   }
 
   try {
-    const sigma = createSigmaClient({ token: rawKey, baseUrl: SIGMA_API_BASE_URL });
+    const sigma = createSigmaClient({ token: rawKey, baseUrl: apiBaseUrl });
     const meRes = await sigma.getMe();
     const me = meRes.data || {};
-
+    // ... mantenha credits, resellerName, fakeEmail ...
     const credits = Number(me.creditsBalance ?? 0);
     const resellerName = me.username || `revenda_${me.id || Date.now()}`;
     const fakeEmail = `${resellerName.toLowerCase().replace(/[^a-z0-9]/g, '')}@sigma.sergio`;
@@ -525,20 +577,24 @@ async function handleSigmaTokenLogin(req, res) {
     let result = await pool.query('SELECT * FROM resellers WHERE natv_api_key = $1', [rawKey]);
     let user = result.rows[0];
 
-    if (!user) {
+        if (!user) {
       const dummyHash = await bcrypt.hash(rawKey, 10);
       const insert = await pool.query(
-        `INSERT INTO resellers (name, email, password_hash, natv_api_key, natv_credits, bot_name)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (email) DO UPDATE SET natv_api_key = $4, natv_credits = $5
+        `INSERT INTO resellers (name, email, password_hash, natv_api_key, natv_credits, sigma_base_url, bot_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (email) DO UPDATE SET natv_api_key = $4, natv_credits = $5, sigma_base_url = COALESCE(NULLIF($6, ''), resellers.sigma_base_url)
          RETURNING *`,
-        [resellerName, fakeEmail, dummyHash, rawKey, credits, DEFAULT_BOT_NAME]
+        [resellerName, fakeEmail, dummyHash, rawKey, credits, originUrl || null, DEFAULT_BOT_NAME]
       );
       user = insert.rows[0];
     } else {
       const update = await pool.query(
-        'UPDATE resellers SET natv_credits = $1, name = $2 WHERE id = $3 RETURNING *',
-        [credits, resellerName, user.id]
+        `UPDATE resellers
+         SET natv_credits = $1,
+             name = $2,
+             sigma_base_url = COALESCE(NULLIF($3, ''), sigma_base_url)
+         WHERE id = $4 RETURNING *`,
+        [credits, resellerName, originUrl || null, user.id]
       );
       user = update.rows[0];
     }
@@ -548,7 +604,8 @@ async function handleSigmaTokenLogin(req, res) {
     res.json({
       token,
       user: {
-        id: user.id,
+               sigma_base_url: user.sigma_base_url || '',
+         id: user.id,
         name: user.name,
         email: user.email,
         wallet_balance: user.wallet_balance,
@@ -691,21 +748,41 @@ app.post('/api/auth/notifique-login', async (req, res) => {
 // 2. INTEGRAÇÕES E PERSONALIZAÇÕES DO REVENDEDOR (SIGMA API v1)
 // ==========================================
 async function handleSigmaValidate(req, res) {
-  const rawKey = String(req.body?.sigma_api_token || req.body?.natv_api_key || '').trim();
+  const rawKey = String(
+    req.body?.sigma_token || req.body?.sigma_api_token || req.body?.natv_api_key || ''
+  ).trim();
   if (!rawKey) return res.status(400).json({ error: 'Informe o Token da API Sigma' });
 
+  const hasUrlField = req.body?.sigma_base_url !== undefined;
+  const originUrl = hasUrlField ? normalizeSigmaOrigin(req.body.sigma_base_url) : undefined;
+  const apiBaseUrl = normalizeSigmaApiBaseUrl(originUrl || '');
+
   try {
-    const sigma = createSigmaClient({ token: rawKey, baseUrl: SIGMA_API_BASE_URL });
+    const sigma = createSigmaClient({ token: rawKey, baseUrl: apiBaseUrl });
     const meRes = await sigma.getMe();
     const me = meRes.data || {};
     const credits = Number(me.creditsBalance ?? 0);
 
-    await pool.query(
-      'UPDATE resellers SET natv_api_key = $1, natv_credits = $2 WHERE id = $3',
-      [rawKey, credits, req.user.id]
-    );
+    if (hasUrlField) {
+      await pool.query(
+        'UPDATE resellers SET natv_api_key = $1, natv_credits = $2, sigma_base_url = $3 WHERE id = $4',
+        [rawKey, credits, originUrl || null, req.user.id]
+      );
+    } else {
+      await pool.query(
+        'UPDATE resellers SET natv_api_key = $1, natv_credits = $2 WHERE id = $3',
+        [rawKey, credits, req.user.id]
+      );
+    }
     sigmaCatalogCache.clear();
-    res.json({ success: true, credits, sigmaData: me, natvData: me });
+    res.json({
+      success: true,
+      credits,
+      sigma_credits: credits,
+      sigma_base_url: originUrl || '',
+      sigmaData: me,
+      natvData: me,
+    });
   } catch (err) {
     if (err instanceof SigmaApiError) {
       return res.status(err.status === 429 ? 429 : 400).json({ error: err.message, code: err.code || undefined });
@@ -716,12 +793,12 @@ async function handleSigmaValidate(req, res) {
 
 app.post('/api/natv/validate', auth, handleSigmaValidate);
 app.post('/api/sigma/validate', auth, handleSigmaValidate);
-
+app.post('/api/integrations/sigma', auth, handleSigmaValidate);
 // Catálogo de servidores, pacotes e DNS do revendedor no Sigma
 app.get('/api/sigma/catalog', auth, async (req, res) => {
   try {
     const r = await pool.query(
-      'SELECT id, natv_api_key, sigma_server_id, sigma_trial_package_id, sigma_paid_packages, hd_player_host FROM resellers WHERE id = $1',
+     'SELECT id, natv_api_key, sigma_base_url, sigma_server_id, sigma_trial_package_id, sigma_paid_packages, hd_player_host FROM resellers WHERE id = $1',
       [req.user.id]
     );
     const reseller = r.rows[0];
@@ -782,7 +859,7 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
   const forceSync = req.query.force === '1' || req.query.force === 'true';
   try {
     const r = await pool.query(
-      'SELECT id, natv_api_key, natv_credits, gestor_provider, gestor_token, wallet_balance, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
+      'SELECT id, natv_api_key, sigma_base_url, natv_credits, gestor_provider, gestor_token, wallet_balance, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
       [userId]
     );
     const reseller = r.rows[0];
@@ -2914,6 +2991,14 @@ function buildSalesPrompt(reseller) {
       .map((app, i) => `${i + 1}º ${app.name}${app.instructions ? ` (${app.instructions})` : ''}`)
       .join(' | ');
 
+  const isLife = isLifeSigmaReseller(reseller);
+  const serverHost = getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : '');
+  const webplayerMain = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
+  const webplayerAlt = isLife ? 'http://tiktokcdn.us' : '';
+  const dnsListText = isLife
+    ? '192.99.169.241 | 51.161.11.163 | 192.99.83.29'
+    : 'Opção 01 (v3): 162.212.154.241 | Opção 02 (v2): 49.13.95.95 | Opção 03 (v2): 65.108.245.51 | Opção 04 (v2): 5.161.202.43';
+
   return `Você é o ${botName}, um vendedor especialista, engajado, educado e consultivo de streaming no WhatsApp.
 Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de 1 hora sem atrito e CONVERTER A VENDA do plano.
 Estilo: leve, entusiasmado na medida certa, simpático e natural. Mensagens CURTAS (máx. 2 a 3 linhas) e APENAS UMA pergunta por vez.
@@ -2963,18 +3048,21 @@ IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas,
 CANAIS ADULTOS (+18):
 - Se o cliente perguntar se tem canais adultos (+18), responda de forma natural e discreta que SIM, o pacote inclui canais adultos protegidos por senha (senha padrão 0000 ou 1234).
 
-APPS POR APARELHO (indique sempre a 1ª opção primeiro, seguindo EXATAMENTE esta ordem):
+APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro, seguindo EXATAMENTE esta ordem cadastrada pela revenda):
 - Samsung: ${formatLine(apps.samsung)} | Última opção: Chamar atendente humano (\`chamar_humano\`)
 - LG: ${formatLine(apps.lg)}
 - Roku: ${formatLine(apps.roku)}
-- Android / Google TV / TV Box / Fire Stick (pelo app *Downloader*):
-  1º (PREFERÊNCIA) *SLIM SMART* — código no Downloader: 8659974
-  2º *SLIM IBO* — código no Downloader: 3718531
-  3º *SLIM XC LIGHT* — código no Downloader: 5897858
-- iPhone / iPad (iOS): 1º *WATCH HUB* (chame \`enviar_logo_app\` para WATCH HUB; após obter e-mail e gerar o teste, entregue com o \`codigo_watch_hub\`, Usuário e Senha)
-- PC / Computador / Notebook (Webplayer direto no navegador): Não precisa instalar nada! O acesso é direto pelo site http://slim.webplayer.top usando apenas Usuário e Senha. Peça o e-mail do cliente e, ao receber, chame \`gerar_teste\` passando \`app_name: "PC"\` e \`email\`.
-- Sistema VIDAA (Hisense/Toshiba VIDAA), TCL antiga e Philips antiga: 1º *CLOUDDY* (100% automático via \`configurar_clouddy\`).
+- Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- TVs Antigas (TCL, Philco, Philips): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
+- Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)}
+- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : `1º WATCH HUB (ou Webplayer: ${webplayerMain})`}
+- PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : `Webplayer direto no navegador: ${webplayerMain}${webplayerAlt ? ` (alternativo: ${webplayerAlt})` : ''}`}
 
+DADOS TÉCNICOS DO PAINEL ATUAL:
+- Host / URL do servidor (quando o app pedir DNS/Host): ${serverHost || 'usar o domínio retornado por gerar_teste'}
+- DNS STB / V3 oficiais deste servidor: ${dnsListText}
+${isLife ? '- Código Downloader do BLACK PRO: 1030537\n- Webplayers: ' + webplayerMain + ' | Alternativo: ' + webplayerAlt : ''}
 PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
 - Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
 - Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou* o Zuxo Player:
@@ -4561,9 +4649,11 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
 
 function formatRealTestMessage(activeReseller, lead, testData) {
   const appUpper = String(lead.chosen_app || '').trim().toUpperCase();
+  const isLife = isLifeSigmaReseller(activeReseller);
   const u = testData.usuario;
   const p = testData.senha;
-  const d = testData.dominio;
+  const d = testData.dominio || getResellerHdPlayerHost(activeReseller) || (isLife ? 'http://bsinxx.cc' : '');
+  const webUrl = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
 
   if (appUpper.includes('ZUXO') || appUpper.includes('MEDIA STATION')) {
     return (
@@ -4579,6 +4669,14 @@ function formatRealTestMessage(activeReseller, lead, testData) {
       `Código: ${activeReseller.watch_hub_code}\n` +
       `Usuário: ${u}\n` +
       `Senha: ${p}`
+    );
+  }
+  if (appUpper.includes('BLACK PRO') || appUpper.includes('SINTONIA')) {
+    return (
+      `Seu teste está pronto! Basta abrir o *${lead.chosen_app}* e entrar com estes dados:\n\n` +
+      `Usuário: ${u}\n` +
+      `Senha: ${p}` +
+      (d ? `\nHost/URL: ${d}` : '')
     );
   }
   if (appUpper.includes('IPTV SMARTERS') || appUpper.includes('SMARTERS')) {
@@ -4597,10 +4695,10 @@ function formatRealTestMessage(activeReseller, lead, testData) {
       `Senha: ${p}`
     );
   }
-  if (appUpper === 'PC' || appUpper.includes('COMPUTADOR') || appUpper.includes('NOTEBOOK') || appUpper.includes('WEB')) {
+  if (appUpper === 'PC' || appUpper.includes('COMPUTADOR') || appUpper.includes('NOTEBOOK') || appUpper.includes('WEB') || appUpper.includes('XBOX') || appUpper.includes('IOS') || appUpper.includes('IPHONE')) {
     return (
-      `Seu teste está pronto! Basta acessar pelo navegador no seu computador e entrar com estes dados:\n\n` +
-      `Site: http://slim.webplayer.top\n` +
+      `Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:\n\n` +
+      `Site: ${webUrl}\n` +
       `Usuário: ${u}\n` +
       `Senha: ${p}`
     );
@@ -6939,7 +7037,7 @@ async function initFollowupColumns() {
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS low_credits_alerted_at TIMESTAMPTZ;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS meta_ads_config JSONB;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS hd_player_host TEXT;`);
-
+await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS sigma_base_url TEXT;`);
     await pool.query(`ALTER TABLE resellers ALTER COLUMN natv_credits TYPE NUMERIC(10,2) USING natv_credits::numeric;`);
     await pool.query(`ALTER TABLE resellers ALTER COLUMN cost_per_reply SET DEFAULT 0.09;`);
     await pool.query(`ALTER TABLE resellers ALTER COLUMN cost_per_test SET DEFAULT 0.30;`);
