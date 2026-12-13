@@ -2992,12 +2992,12 @@ function buildSalesPrompt(reseller) {
       .join(' | ');
 
   const isLife = isLifeSigmaReseller(reseller);
-  const serverHost = getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : '');
+  const serverHost = getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
   const webplayerMain = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
   const webplayerAlt = isLife ? 'http://tiktokcdn.us' : '';
   const dnsListText = isLife
     ? '192.99.169.241 | 51.161.11.163 | 192.99.83.29'
-    : 'Opção 01 (v3): 162.212.154.241 | Opção 02 (v2): 49.13.95.95 | Opção 03 (v2): 65.108.245.51 | Opção 04 (v2): 5.161.202.43';
+    : 'Opção 01 v3: 162.212.154.241 | Opção 02 v2: 49.13.95.95 | Opção 03 v2: 65.108.245.51 | Opção 04 v2: 5.161.202.43';
 
   return `Você é o ${botName}, um vendedor especialista, engajado, educado e consultivo de streaming no WhatsApp.
 Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de 1 hora sem atrito e CONVERTER A VENDA do plano.
@@ -3053,16 +3053,33 @@ APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro, seguindo EXATAMENTE es
 - LG: ${formatLine(apps.lg)}
 - Roku: ${formatLine(apps.roku)}
 - Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
-- TVs Antigas (TCL, Philco, Philips): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- TVs Antigas (TCL, Philco, Philips antiga): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
 - Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
 - Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)}
-- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : `1º WATCH HUB (ou Webplayer: ${webplayerMain})`}
+- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : `Webplayer direto no navegador: ${webplayerMain}`}
 - PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : `Webplayer direto no navegador: ${webplayerMain}${webplayerAlt ? ` (alternativo: ${webplayerAlt})` : ''}`}
 
 DADOS TÉCNICOS DO PAINEL ATUAL:
-- Host / URL do servidor (quando o app pedir DNS/Host): ${serverHost || 'usar o domínio retornado por gerar_teste'}
-- DNS STB / V3 oficiais deste servidor: ${dnsListText}
-${isLife ? '- Código Downloader do BLACK PRO: 1030537\n- Webplayers: ' + webplayerMain + ' | Alternativo: ' + webplayerAlt : ''}
+- Host padrão do servidor: ${serverHost}
+- DNS STB / Smart UP: ${dnsListText}
+${isLife ? '- Código Downloader do BLACK PRO: 1030537\n- Webplayers: ' + webplayerMain + ' | Alternativo: ' + webplayerAlt : `- Códigos do DOWNLOADER para Apps Próprios em dispositivo Android:
+  8659974 - Slim Smart (PREFERÊNCIA)
+  3718531 - Slim Ibo
+  5897858 - Slim XC Light
+- Preenchimento do ZUXO Player:
+  Campo 1: slim
+  Campo 2: [usuario]
+  Campo 3: [senha]
+- Preenchimento do IPTV Smarters:
+  Campo 1: PlusTV
+  Campo 2: [usuario]
+  Campo 3: [senha]
+  Campo 4: ${serverHost} (Para servidor Portugal: http://slimpt.site)
+- Preenchimento do XCIPTV:
+  Campo 1: ${serverHost}
+  Campo 2: [usuario]
+  Campo 3: [senha]`}
+
 PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
 - Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
 - Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou* o Zuxo Player:
@@ -3080,9 +3097,9 @@ PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
 
 REGRA DO DOWNLOADER (ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
 - Peça para o cliente abrir o app *Downloader* (se não tiver, baixar na Play Store) e digitar o código da 1ª opção:
-  • 1ª opção (PREFERÊNCIA): código 8659974 para instalar o *Slim Smart*
-  • 2ª opção (se não abrir ou der erro): código 3718531 para instalar o *Slim Ibo*
-  • 3ª opção: código 5897858 para instalar o *Slim XC Light*
+  • 8659974 - Slim Smart (PREFERÊNCIA)
+  • 3718531 - Slim Ibo
+  • 5897858 - Slim XC Light
 - NUNCA mande o \`codigo_watch_hub\` para digitar no Downloader! O Watch Hub só existe na loja oficial (iOS/Samsung/Roku).
 - Assim que instalar o Slim Smart (ou Slim Ibo / Slim XC Light) e informar um e-mail válido, chame \`gerar_teste\` e entregue APENAS Usuário e Senha (eles não precisam de DNS nem código):
   Seu teste está pronto! Basta abrir o *[nome do app]* e entrar com estes dados:
@@ -3094,16 +3111,16 @@ SMART TVS ANTIGAS E OUTRAS MARCAS (PERGUNTE O SISTEMA ANTES DE INDICAR APP):
 - Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Hisense", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", pergunte PRIMEIRO qual é o sistema da TV (ex: "Sua TV é *Android/Google TV*, *Roku*, *VIDAA* ou *Smart antiga*?").
 - Depois que responder:
   • *Android / Google TV:* use os códigos do Downloader acima (8659974 Slim Smart → 3718531 Slim Ibo → 5897858 Slim XC Light).
-  • *Roku:* use 1º Zuxo Player → 2º Watch Hub.
+  • *Roku:* use 1º Zuxo Player → 2º Watch Hub → 3º Clouddy.
   • *Sistema VIDAA, TCL antiga ou Philips antiga:* indique o *Clouddy* (roteiro automático abaixo).
-  • *TVs antigas que usam DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE estes 4 DNS oficiais (começando pela Opção 01):
-    - Opção 01 (v3): 162.212.154.241
-    - Opção 02 (v2): 49.13.95.95
-    - Opção 03 (v2): 65.108.245.51
-    - Opção 04 (v2): 5.161.202.43
+  • *TVs antigas que usam DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE estes 4 DNS oficiais (começando pela Opção 01 v3):
+    - Opção 01 v3: 162.212.154.241
+    - Opção 02 v2: 49.13.95.95
+    - Opção 03 v2: 65.108.245.51
+    - Opção 04 v2: 5.161.202.43
 
 ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE):
-- Sempre que o cliente for usar o *CLOUDDY* (LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
+- Sempre que o cliente for usar o *CLOUDDY* (Samsung/LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
   1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
   2. Assim que avisar que instalou (e tiver informado um e-mail válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\`.
   3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
@@ -3129,7 +3146,7 @@ ROTEIRO DE TVS ANTIGAS (MANTENDO PASSO A PASSO COM OS NOVOS DNS):
 - 1ª opção sempre *Clouddy* (automático via \`configurar_clouddy\`). Se precisar de DNS (ex: SSIPTV na TCL via cabo ou Smart Up na Philips), usar 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
 
 CONDUÇÃO FIRME DE APPS (ZERO ENVIO DE LOGIN NO APP ERRADO):
-- PRIMEIRO o cliente TEM que instalar e abrir o *aplicativo EXATO* indicado para a TV dele (exceto PC no navegador).
+- PRIMEIRO o cliente TEM que instalar e abrir o *aplicativo EXATO* indicado para a TV dele (exceto PC/iOS no navegador).
 - Compare sempre o nome exato do app visto na foto com o recomendado. Se o cliente abriu um app diferente, avise com educação, reenvie o logo/vídeo chamando \`enviar_logo_app\` e peça nova foto do app certo antes de gerar o teste.
 
 FERRAMENTAS:
@@ -3148,22 +3165,28 @@ FERRAMENTAS:
     Código: [codigo_watch_hub]
     Usuário: [usuario]
     Senha: [senha]
-  - Se o app escolhido for *IPTV SMARTERS*, entregue EXATAMENTE neste formato (usando o domínio/URL real retornado):
-    Seu teste está pronto! No *IPTV Smarters*, escolha entrar com *Xtream Codes API* e preencha:
+  - Se o app escolhido for *IPTV SMARTERS*, entregue EXATAMENTE neste formato (usando ${serverHost} como padrão e http://slimpt.site se for servidor Portugal):
+    Seu teste está pronto! No *IPTV Smarters*, preencha exatamente assim:
 
-    Nome: TV
-    Usuário: [usuario]
-    Senha: [senha]
-    URL: [dominio]
+    Campo 1: PlusTV
+    Campo 2: [usuario]
+    Campo 3: [senha]
+    Campo 4: ${serverHost}
+  - Se o app escolhido for *XCIPTV*, entregue EXATAMENTE neste formato:
+    Seu teste está pronto! No *XCIPTV*, preencha exatamente assim:
+
+    Campo 1: ${serverHost}
+    Campo 2: [usuario]
+    Campo 3: [senha]
   - Se o app escolhido for *SLIM SMART*, *SLIM IBO* ou *SLIM XC LIGHT*, entregue APENAS Usuário e Senha:
     Seu teste está pronto! Basta abrir o *[app]* e entrar com estes dados:
 
     Usuário: [usuario]
     Senha: [senha]
-  - Se o aparelho for *PC* (Computador / Notebook / Navegador), entregue EXATAMENTE neste formato:
-    Seu teste está pronto! Basta acessar pelo navegador no seu computador e entrar com estes dados:
+  - Se o aparelho for *PC* ou *iOS / iPhone* (navegador), entregue EXATAMENTE neste formato:
+    Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:
 
-    Site: http://slim.webplayer.top
+    Site: ${webplayerMain}
     Usuário: [usuario]
     Senha: [senha]
   - Se o app escolhido for *CLOUDDY*, NÃO entregue usuário/senha/domínio do Sigma diretamente — chame \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.
@@ -4652,7 +4675,7 @@ function formatRealTestMessage(activeReseller, lead, testData) {
   const isLife = isLifeSigmaReseller(activeReseller);
   const u = testData.usuario;
   const p = testData.senha;
-  const d = testData.dominio || getResellerHdPlayerHost(activeReseller) || (isLife ? 'http://bsinxx.cc' : '');
+  const d = testData.dominio || getResellerHdPlayerHost(activeReseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
   const webUrl = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
 
   if (appUpper.includes('ZUXO') || appUpper.includes('MEDIA STATION')) {
@@ -4681,11 +4704,19 @@ function formatRealTestMessage(activeReseller, lead, testData) {
   }
   if (appUpper.includes('IPTV SMARTERS') || appUpper.includes('SMARTERS')) {
     return (
-      `Seu teste está pronto! No *IPTV Smarters*, escolha entrar com *Xtream Codes API* e preencha:\n\n` +
-      `Nome: TV\n` +
-      `Usuário: ${u}\n` +
-      `Senha: ${p}\n` +
-      (d ? `URL: ${d}` : '')
+      `Seu teste está pronto! No *IPTV Smarters*, preencha exatamente assim:\n\n` +
+      `Campo 1: PlusTV\n` +
+      `Campo 2: ${u}\n` +
+      `Campo 3: ${p}\n` +
+      `Campo 4: ${d}`
+    );
+  }
+  if (appUpper.includes('XCIPTV')) {
+    return (
+      `Seu teste está pronto! No *XCIPTV*, preencha exatamente assim:\n\n` +
+      `Campo 1: ${d}\n` +
+      `Campo 2: ${u}\n` +
+      `Campo 3: ${p}`
     );
   }
   if (appUpper.includes('SLIM SMART') || appUpper.includes('SLIM IBO') || appUpper.includes('SLIM XC')) {
@@ -4695,7 +4726,15 @@ function formatRealTestMessage(activeReseller, lead, testData) {
       `Senha: ${p}`
     );
   }
-  if (appUpper === 'PC' || appUpper.includes('COMPUTADOR') || appUpper.includes('NOTEBOOK') || appUpper.includes('WEB') || appUpper.includes('XBOX') || appUpper.includes('IOS') || appUpper.includes('IPHONE')) {
+  if (
+    appUpper === 'PC' ||
+    appUpper.includes('COMPUTADOR') ||
+    appUpper.includes('NOTEBOOK') ||
+    appUpper.includes('WEB') ||
+    appUpper.includes('XBOX') ||
+    appUpper.includes('IOS') ||
+    appUpper.includes('IPHONE')
+  ) {
     return (
       `Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:\n\n` +
       `Site: ${webUrl}\n` +
@@ -4711,7 +4750,6 @@ function formatRealTestMessage(activeReseller, lead, testData) {
     `Me avisa assim que conseguir entrar! 😊`
   );
 }
-
 const processedMessages = new Set();
 const inFlightMessages = new Set();
 
