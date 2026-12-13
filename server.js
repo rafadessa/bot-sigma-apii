@@ -82,7 +82,7 @@ app.use('/audios', express.static(AUDIOS_DIR));
 app.get('/', (req, res) =>
   res.json({
     status: 'ok',
-    app: 'API do Sérgio v1.1 (Multi-Revendas Isolado: Sigma API v1 + Login/Suporte Notifique)',
+    app: 'API do Sérgio v1.2 (Tabela de Planos Atualizada + Multi-Revendas Sigma/Notifique)',
   })
 );
 
@@ -280,30 +280,42 @@ async function activateTrialOnFirstConnect(resellerId) {
 
 // Tabela padrão de preços (pode ser sobrescrita por revendedor em custom_prices)
 const DEFAULT_PLAN_PRICES = {
-  1: { 1: 29.9, 3: 74.9, 6: 149.9, 12: 279.9 },
-  2: { 1: 50.0, 3: 149.9, 6: 299.9, 12: 499.9 },
-  3: { 1: 70.0 },
-  4: { 1: 90.0 },
+  1: { 1: 20.0, 3: 60.0, 6: 120.0, 12: 200.0 },
+  2: { 1: 35.0, 3: 110.0, 6: 180.0 },
+  3: { 1: 50.0, 3: 150.0, 6: 300.0 },
+  4: { 1: 60.0 },
 };
 
 function getResellerPrices(reseller) {
   const custom = reseller?.custom_prices;
   if (!custom || typeof custom !== 'object') return DEFAULT_PLAN_PRICES;
+  const optPrice = (v) => {
+    if (v === '' || v === null || v === undefined) return null;
+    const n = Number(String(v).replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const p2_12 = optPrice(custom?.[2]?.[12]);
   return {
     1: {
-      1: Number(custom?.[1]?.[1] ?? DEFAULT_PLAN_PRICES[1][1]),
-      3: Number(custom?.[1]?.[3] ?? DEFAULT_PLAN_PRICES[1][3]),
-      6: Number(custom?.[1]?.[6] ?? DEFAULT_PLAN_PRICES[1][6]),
-      12: Number(custom?.[1]?.[12] ?? DEFAULT_PLAN_PRICES[1][12]),
+      1: optPrice(custom?.[1]?.[1]) ?? DEFAULT_PLAN_PRICES[1][1],
+      3: optPrice(custom?.[1]?.[3]) ?? DEFAULT_PLAN_PRICES[1][3],
+      6: optPrice(custom?.[1]?.[6]) ?? DEFAULT_PLAN_PRICES[1][6],
+      12: optPrice(custom?.[1]?.[12]) ?? DEFAULT_PLAN_PRICES[1][12],
     },
     2: {
-      1: Number(custom?.[2]?.[1] ?? DEFAULT_PLAN_PRICES[2][1]),
-      3: Number(custom?.[2]?.[3] ?? DEFAULT_PLAN_PRICES[2][3]),
-      6: Number(custom?.[2]?.[6] ?? DEFAULT_PLAN_PRICES[2][6]),
-      12: Number(custom?.[2]?.[12] ?? DEFAULT_PLAN_PRICES[2][12]),
+      1: optPrice(custom?.[2]?.[1]) ?? DEFAULT_PLAN_PRICES[2][1],
+      3: optPrice(custom?.[2]?.[3]) ?? DEFAULT_PLAN_PRICES[2][3],
+      6: optPrice(custom?.[2]?.[6]) ?? DEFAULT_PLAN_PRICES[2][6],
+      ...(p2_12 ? { 12: p2_12 } : {}),
     },
-    3: { 1: Number(custom?.[3]?.[1] ?? DEFAULT_PLAN_PRICES[3][1]) },
-    4: { 1: Number(custom?.[4]?.[1] ?? DEFAULT_PLAN_PRICES[4][1]) },
+    3: {
+      1: optPrice(custom?.[3]?.[1]) ?? DEFAULT_PLAN_PRICES[3][1],
+      3: optPrice(custom?.[3]?.[3]) ?? DEFAULT_PLAN_PRICES[3][3],
+      6: optPrice(custom?.[3]?.[6]) ?? DEFAULT_PLAN_PRICES[3][6],
+    },
+    4: {
+      1: optPrice(custom?.[4]?.[1]) ?? DEFAULT_PLAN_PRICES[4][1],
+    },
   };
 }
 
@@ -332,7 +344,11 @@ function getResellerPromoPrices(reseller) {
       6: parseOpt(promo?.[2]?.[6]),
       12: parseOpt(promo?.[2]?.[12]),
     },
-    3: { 1: parseOpt(promo?.[3]?.[1]) },
+    3: {
+      1: parseOpt(promo?.[3]?.[1]),
+      3: parseOpt(promo?.[3]?.[3]),
+      6: parseOpt(promo?.[3]?.[6]),
+    },
     4: { 1: parseOpt(promo?.[4]?.[1]) },
   };
 }
@@ -2936,8 +2952,8 @@ CONFERÊNCIA DE ERRO DE DIGITAÇÃO:
 
 PLANOS (até 4 telas simultâneas):
 - 1 tela: Mensal ${formatPlanPriceText(reseller, 1, 1)} | Trimestral ${formatPlanPriceText(reseller, 1, 3)} | Semestral ${formatPlanPriceText(reseller, 1, 6)} | Anual ${formatPlanPriceText(reseller, 1, 12)}
-- 2 telas: Mensal ${formatPlanPriceText(reseller, 2, 1)} | Trimestral ${formatPlanPriceText(reseller, 2, 3)} | Semestral ${formatPlanPriceText(reseller, 2, 6)} | Anual ${formatPlanPriceText(reseller, 2, 12)}
-- 3 telas: Mensal ${formatPlanPriceText(reseller, 3, 1)}
+- 2 telas: Mensal ${formatPlanPriceText(reseller, 2, 1)} | Trimestral ${formatPlanPriceText(reseller, 2, 3)} | Semestral ${formatPlanPriceText(reseller, 2, 6)}${formatPlanPriceText(reseller, 2, 12) ? ` | Anual ${formatPlanPriceText(reseller, 2, 12)}` : ''}
+- 3 telas: Mensal ${formatPlanPriceText(reseller, 3, 1)} | Trimestral ${formatPlanPriceText(reseller, 3, 3)} | Semestral ${formatPlanPriceText(reseller, 3, 6)}
 - 4 telas: Mensal ${formatPlanPriceText(reseller, 4, 1)}
 - Teste grátis: 1 hora.
 Regra: nunca jogue a tabela completa antes de oferecer o teste grátis (se perguntar preço, diga "a partir de R$ ${precoMensalAtual}/mês" e puxe para o teste). Só informe opções de 2, 3 ou 4 telas se o cliente perguntar.
@@ -3105,8 +3121,9 @@ FLUXO DE ATENDIMENTO DE SUPORTE:
 
 PLANOS PARA RENOVAÇÃO / UPGRADE (sempre informe \`screens\` correto ao chamar \`gerar_pix_plano\`):
 - 1 tela: Mensal R$ ${formatBRL(prices[1][1])} | Trimestral R$ ${formatBRL(prices[1][3])} | Semestral R$ ${formatBRL(prices[1][6])} | Anual R$ ${formatBRL(prices[1][12])}
-- 2 telas: Mensal R$ ${formatBRL(prices[2][1])} | Trimestral R$ ${formatBRL(prices[2][3])} | Semestral R$ ${formatBRL(prices[2][6])} | Anual R$ ${formatBRL(prices[2][12])}
-- 3 telas: Mensal R$ ${formatBRL(prices[3][1])} | 4 telas: Mensal R$ ${formatBRL(prices[4][1])}`;
+- 2 telas: Mensal R$ ${formatBRL(prices[2][1])} | Trimestral R$ ${formatBRL(prices[2][3])} | Semestral R$ ${formatBRL(prices[2][6])}${prices[2][12] ? ` | Anual R$ ${formatBRL(prices[2][12])}` : ''}
+- 3 telas: Mensal R$ ${formatBRL(prices[3][1])} | Trimestral R$ ${formatBRL(prices[3][3])} | Semestral R$ ${formatBRL(prices[3][6])}
+- 4 telas: Mensal R$ ${formatBRL(prices[4][1])}`;
 }
 // Registro de envios do bot (evita que o eco da Evolution pause a IA)
 const botSentIds = new Set();
@@ -7649,7 +7666,7 @@ app.post('/api/gestor/cobrar-cliente', auth, async (req, res) => {
     const instanceName = instRes.rows[0]?.instance_name;
     if (!instanceName) return res.status(400).json({ error: 'WhatsApp não conectado.' });
 
-    const valorNum = Number(String(custom_amount ?? client.plan_price ?? 29.9).replace(',', '.'));
+    const valorNum = Number(String(custom_amount ?? client.plan_price ?? DEFAULT_PLAN_PRICES[1][1]).replace(',', '.'));
     const expBr = client.exp_date
       ? new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo' }).format(new Date(String(client.exp_date).replace(' ', 'T')))
       : 'em breve';
@@ -8097,7 +8114,7 @@ async function runRenewalFollowup() {
         continue;
       }
 
-      const mensalVal = formatBRL(getEffectivePlanPrice(reseller, 1, 1) || 29.9);
+      const mensalVal = formatBRL(getEffectivePlanPrice(reseller, 1, 1) || DEFAULT_PLAN_PRICES[1][1]);
 
       for (const c of sigmaList) {
         if (!c?.username || !c?.expires_at) continue;
@@ -8917,7 +8934,7 @@ app.get('/api/dre', auth, async (req, res) => {
       [req.user.id]
     );
     const reseller = resellerRes.rows[0] || {};
-    const fallbackPlanPrice = Number(getResellerPrices(reseller)[1][1] || 29.9);
+    const fallbackPlanPrice = Number(getResellerPrices(reseller)[1][1] || DEFAULT_PLAN_PRICES[1][1]);
 
     const [salesAggRes, walletAggRes, walletAllTimeRes, expensesAggRes, salesListRes, expensesListRes] =
       await Promise.all([
