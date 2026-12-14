@@ -4874,7 +4874,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
 
   if (processedMessages.has(msgId) || inFlightMessages.has(msgId)) return;
   inFlightMessages.add(msgId);
-
+  let acquiredLeadLock = false;
   try {
     const messageContainer = unwrapMessageContainer(dataObj);
     const adInfo = detectMetaAdContext(messageContainer, dataObj);
@@ -4930,7 +4930,8 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       console.log(`⏳ [TRAVA CLIENTE] Resposta em andamento para ${remoteJid}, ignorando sobreposição.`);
       return;
     }
-    activeLeadLocks.add(leadLockKey);
+        activeLeadLocks.add(leadLockKey);
+    acquiredLeadLock = true;
     console.log(
       `2. [MENSAGEM CAPTURADA] De: ${remoteJid}${adInfo.isMetaAd ? ` [META AD: ${adInfo.source}]` : ''} | Instância: ${instance} | Tipo: ${
         audioMsg ? 'ÁUDIO' : imageMsg ? 'IMAGEM' : 'TEXTO'
@@ -5948,10 +5949,10 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         processedMessages.delete(msgId);
       }
     }
-  } finally {
+   } finally {
     inFlightMessages.delete(msgId);
+    if (acquiredLeadLock) activeLeadLocks.delete(`${instance}:${remoteJid}`);
   }
-}
 
 // ============================================================================
 // DECODIFICADOR PROTOBUF NATIVO PARA messages.edited (PeerDataOperation / PlaceholderResend)
@@ -9154,9 +9155,9 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
       resellerFilter = 'AND l.reseller_id = $3';
     }
     const { rows } = await pool.query(
-      `SELECT l.id AS lead_id, l.phone, l.name, l.instance_name, l.reseller_id,
-              r.natv_api_key, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
-              lm.id AS msg_id, lm.content, lm.created_at
+           `SELECT l.id AS lead_id, l.phone, l.name, l.instance_name, l.reseller_id,
+              r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
+              lm.id AS msg_id, lm.content, lm.created_atu
        FROM leads l
        JOIN resellers r ON r.id = l.reseller_id
        JOIN LATERAL (
@@ -9231,9 +9232,10 @@ async function runMissedMessagesSweep() {
   missedSweepRunning = true;
 
   try {
-    const instRes = await pool.query(`
+        const instRes = await pool.query(`
       SELECT wi.instance_name, wi.reseller_id,
-             r.natv_api_key, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active
+             r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active
+      FROM whatsapp_instances wi
       FROM whatsapp_instances wi
       JOIN resellers r ON r.id = wi.reseller_id
       WHERE COALESCE(r.bot_active, true) = true
