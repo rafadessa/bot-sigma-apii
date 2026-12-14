@@ -6936,11 +6936,16 @@ async function initFollowupColumns() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
-      CREATE TABLE IF NOT EXISTS processed_webhook_messages (
+           CREATE TABLE IF NOT EXISTS processed_webhook_messages (
         msg_id TEXT PRIMARY KEY,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
+
+    await pool.query(`
+      ALTER TABLE leads
+      ADD COLUMN IF NOT EXISTS email TEXT,
+    
       ALTER TABLE leads
       ADD COLUMN IF NOT EXISTS email TEXT,
       ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0,
