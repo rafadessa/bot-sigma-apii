@@ -4709,7 +4709,7 @@ function formatRealTestMessage(activeReseller, lead, testData) {
 
 const processedMessages = new Set();
 const inFlightMessages = new Set();
-
+const activeLeadLocks = new Set();
 function markMessageProcessed(msgId) {
   if (!msgId) return;
   processedMessages.add(msgId);
@@ -4914,7 +4914,23 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
     }
 
     markMessageProcessed(msgId);
+    if (key?.id) {
+      const dbLock = await pool.query(
+        `INSERT INTO processed_webhook_messages (msg_id)
+         VALUES ($1)
+         ON CONFLICT (msg_id) DO NOTHING
+         RETURNING msg_id`,
+        [String(key.id)]
+      );
+      if (dbLock.rows.length === 0) return;
+    }
 
+    const leadLockKey = `${instance}:${remoteJid}`;
+    if (activeLeadLocks.has(leadLockKey)) {
+      console.log(`⏳ [TRAVA CLIENTE] Resposta em andamento para ${remoteJid}, ignorando sobreposição.`);
+      return;
+    }
+    activeLeadLocks.add(leadLockKey);
     console.log(
       `2. [MENSAGEM CAPTURADA] De: ${remoteJid}${adInfo.isMetaAd ? ` [META AD: ${adInfo.source}]` : ''} | Instância: ${instance} | Tipo: ${
         audioMsg ? 'ÁUDIO' : imageMsg ? 'IMAGEM' : 'TEXTO'
@@ -6852,7 +6868,79 @@ app.get('/api/sigma/clients', auth, handleListSigmaClients);
 
 async function initFollowupColumns() {
   try {
+    
+          await pool.query(`CREATE EXTENSION IF NOT EXISTS pgcrypto;`);
+
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS resellers (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        name TEXT,
+        email TEXT UNIQUE,
+        password_hash TEXT,
+        natv_api_key TEXT,
+        natv_credits NUMERIC(10,2) DEFAULT 0,
+        wallet_balance NUMERIC(12,2) DEFAULT 0,
+        watch_hub_code TEXT,
+        mp_access_token TEXT,
+        bot_active BOOLEAN DEFAULT TRUE,
+        cost_per_reply NUMERIC(10,2) DEFAULT 0.09,
+        cost_per_test NUMERIC(10,2) DEFAULT 0.30,
+        cost_per_activation NUMERIC(10,2) DEFAULT 1.50,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS whatsapp_instances (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        reseller_id UUID NOT NULL REFERENCES resellers(id) ON DELETE CASCADE,
+        instance_name TEXT UNIQUE NOT NULL,
+        status TEXT DEFAULT 'disconnected',
+        qr_code_base64 TEXT,
+        bot_type TEXT DEFAULT 'sales',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS leads (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        reseller_id UUID NOT NULL REFERENCES resellers(id) ON DELETE CASCADE,
+        phone TEXT NOT NULL,
+        name TEXT,
+        last_message TEXT,
+        last_interaction TIMESTAMPTZ DEFAULT NOW(),
+        stage TEXT DEFAULT 'NOVO',
+        chosen_app TEXT,
+        natv_username TEXT,
+        needs_human BOOLEAN DEFAULT FALSE,
+        tab TEXT DEFAULT 'vendas',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+        sender TEXT NOT NULL,
+        content TEXT,
+        media_url TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS wallet_transactions (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        reseller_id UUID NOT NULL REFERENCES resellers(id) ON DELETE CASCADE,
+        type TEXT NOT NULL,
+        category TEXT,
+        amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+        description TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS processed_webhook_messages (
+        msg_id TEXT PRIMARY KEY,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
       ALTER TABLE leads
       ADD COLUMN IF NOT EXISTS email TEXT,
       ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0,
@@ -9113,9 +9201,10 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
         summary.processed++;
       } catch (err) {
         console.error('❌ [RECUPERAÇÃO BANCO] Erro no lead', r.lead_id, err.message);
-      } finally {
-        inFlightMessages.delete(attemptKey);
-      }
+       } finally {
+    inFlightMessages.delete(msgId);
+    activeLeadLocks.delete(`${instance}:${remoteJid}`);
+  }
       await new Promise((res) => setTimeout(res, 2500));
     }
   } catch (err) {
