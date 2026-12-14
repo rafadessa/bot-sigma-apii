@@ -9209,7 +9209,7 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
        } finally {
     inFlightMessages.delete(msgId);
     activeLeadLocks.delete(`${instance}:${remoteJid}`);
-  }
+  } }
       await new Promise((res) => setTimeout(res, 2500));
     }
   } catch (err) {
