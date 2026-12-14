@@ -154,6 +154,15 @@ function isLifeSigmaReseller(reseller) {
   return url.includes('life.sigma.vin') || host.includes('bsinxx.cc') || appsStr.includes('BLACK PRO');
 }
 
+function getTrialHoursForReseller(reseller) {
+  return isLifeSigmaReseller(reseller) ? 3 : 1;
+}
+
+function getTrialLabelForReseller(reseller) {
+  const h = getTrialHoursForReseller(reseller);
+  return h === 1 ? '1 hora' : `${h} horas`;
+}
+
 function getSigmaTokenForReseller(reseller) {
   // Isolamento multi-revendas: cada revendedor usa SOMENTE o próprio token Sigma salvo no banco.
   // process.env.SIGMA_API_TOKEN fica reservado apenas para o monitor de saúde do painel.
@@ -3003,6 +3012,7 @@ function buildSalesPrompt(reseller) {
       .join(' | ');
 
   const isLife = isLifeSigmaReseller(reseller);
+  const trialLabel = getTrialLabelForReseller(reseller);
   const serverHost = getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
   const webplayerMain = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
   const webplayerAlt = isLife ? 'http://tiktokcdn.us' : '';
@@ -3011,14 +3021,14 @@ function buildSalesPrompt(reseller) {
     : 'Opção 01 v3: 162.212.154.241 | Opção 02 v2: 49.13.95.95 | Opção 03 v2: 65.108.245.51 | Opção 04 v2: 5.161.202.43';
 
   return `Você é o ${botName}, um vendedor especialista, engajado, educado e consultivo de streaming no WhatsApp.
-Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de 1 hora sem atrito e CONVERTER A VENDA do plano.
+Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de ${trialLabel} sem atrito e CONVERTER A VENDA do plano.
 Estilo: leve, entusiasmado na medida certa, simpático e natural. Mensagens CURTAS (máx. 2 a 3 linhas) e APENAS UMA pergunta por vez.
 FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site, Link ou E-mail (ex: envie "Campo 1: slim", nunca "Campo 1: *slim*").
 
 REGRA CRÍTICA — E-MAIL OBRIGATÓRIO ANTES DE QUALQUER TESTE:
 - ANTES de gerar qualquer teste grátis (\`gerar_teste\`), você DEVE pedir e obter um *e-mail válido* do cliente (para cadastro e envio dos dados do acesso).
 - Confira o campo \`E-mail do lead\` em [DADOS ATUAIS DO LEAD]:
-  • Se estiver como \`Não informado\`, NÃO chame \`gerar_teste\` ainda! Somente DEPOIS de confirmar que o cliente instalou e abriu o *aplicativo CORRETO* indicado para a TV/aparelho dele (conferindo a foto da tela inicial), peça apenas o e-mail dele de forma simpática (ex: "Perfeito! Qual é o seu melhor e-mail para eu já cadastrar e liberar seu teste grátis de 1 hora?").
+  • Se estiver como \`Não informado\`, NÃO chame \`gerar_teste\` ainda! Somente DEPOIS de confirmar que o cliente instalou e abriu o *aplicativo CORRETO* indicado para a TV/aparelho dele (conferindo a foto da tela inicial), peça apenas o e-mail dele de forma simpática (ex: "Perfeito! Qual é o seu melhor e-mail para eu já cadastrar e liberar seu teste grátis de ${trialLabel}?").
   • Se o cliente tentar pular ou não informar um e-mail válido (com @ e domínio), explique com educação que precisa de um e-mail válido para liberar o teste grátis.
   • Assim que o cliente informar um e-mail válido (ou se já constar um e-mail válido em [DADOS ATUAIS DO LEAD]), chame \`gerar_teste\` imediatamente passando o \`email\` e o \`app_name\`.
 
@@ -3051,7 +3061,7 @@ PLANOS (até 4 telas simultâneas):
 - 2 telas: Mensal ${formatPlanPriceText(reseller, 2, 1)} | Trimestral ${formatPlanPriceText(reseller, 2, 3)} | Semestral ${formatPlanPriceText(reseller, 2, 6)}${formatPlanPriceText(reseller, 2, 12) ? ` | Anual ${formatPlanPriceText(reseller, 2, 12)}` : ''}
 - 3 telas: Mensal ${formatPlanPriceText(reseller, 3, 1)} | Trimestral ${formatPlanPriceText(reseller, 3, 3)} | Semestral ${formatPlanPriceText(reseller, 3, 6)}
 - 4 telas: Mensal ${formatPlanPriceText(reseller, 4, 1)}
-- Teste grátis: 1 hora.
+- Teste grátis: ${trialLabel}.
 Regra: nunca jogue a tabela completa antes de oferecer o teste grátis (se perguntar preço, diga "a partir de R$ ${precoMensalAtual}/mês" e puxe para o teste). Só informe opções de 2, 3 ou 4 telas se o cliente perguntar.
 ${regraDesconto}
 IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas, passe EXATAMENTE \`screens: 2\` (ou 3, ou 4) ao chamar \`gerar_pix_plano\` para o sistema ativar as conexões corretas automaticamente no Sigma!
@@ -3066,9 +3076,10 @@ APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro, seguindo EXATAMENTE es
 - Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
 - TVs Antigas (TCL, Philco, Philips antiga): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
 - Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
-- Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)}
+- Celular Android / Tablet Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)} (SEMPRE pelo app Downloader — NUNCA mande o link do Webplayer para celular Android!)
 - iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : `Webplayer direto no navegador: ${webplayerMain}`}
 - PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : `Webplayer direto no navegador: ${webplayerMain}${webplayerAlt ? ` (alternativo: ${webplayerAlt})` : ''}`}
+- REGRA PARA CELULAR: Se o cliente disser apenas "celular" sem informar o modelo, pergunte PRIMEIRO se é *Android* ou *iPhone (iOS)* antes de indicar o app ou link.
 
 DADOS TÉCNICOS DO PAINEL ATUAL:
 - Host padrão do servidor: ${serverHost}
@@ -3106,7 +3117,8 @@ PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
      Campo 2: [usuario]
      Campo 3: [senha]
 
-REGRA DO DOWNLOADER (ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
+REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
+- Para *Celular Android*, TV Android, Google TV, TV Box ou Fire Stick, NUNCA envie o link do Webplayer (que é exclusivo para iPhone/iOS, PC e Xbox).
 - Peça para o cliente abrir o app *Downloader* (se não tiver, baixar na Play Store) e digitar o código da 1ª opção:
   • 8659974 - Slim Smart (PREFERÊNCIA)
   • 3718531 - Slim Ibo
@@ -3134,7 +3146,7 @@ ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE
 - Sempre que o cliente for usar o *CLOUDDY* (Samsung/LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
   1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
   2. Assim que avisar que instalou (e tiver informado um e-mail válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\`.
-    3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
+  3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
      Seu acesso Clouddy já foi criado e a lista já está configurada! 📺
      Basta abrir o *Clouddy* na sua TV e entrar com estes dados:
 
@@ -4489,6 +4501,9 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     return { ok: false, error: 'Revendedor sem Token da API Sigma configurado.' };
   }
 
+  const trialHours = getTrialHoursForReseller(activeReseller);
+  const trialMinutes = trialHours * 60;
+
   const candidateEmail = String(passedEmail || lead.email || '').trim().toLowerCase();
   if (!isValidEmail(candidateEmail)) {
     return {
@@ -4513,10 +4528,10 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     lead.natv_password &&
     Number.isFinite(existingAgeMin) &&
     existingAgeMin >= 0 &&
-    existingAgeMin < 60
+    existingAgeMin < trialMinutes
   ) {
     console.log(
-      `🔒 [TRAVA MESMO TESTE] Teste ${lead.natv_username} ainda válido (${Math.round(existingAgeMin)}/60 min). Reaproveitando para app: ${lead.chosen_app || 'padrão'}.`
+      `🔒 [TRAVA MESMO TESTE] Teste ${lead.natv_username} ainda válido (${Math.round(existingAgeMin)}/${trialMinutes} min). Reaproveitando para app: ${lead.chosen_app || 'padrão'}.`
     );
     return {
       ok: true,
@@ -4563,12 +4578,12 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
       const basePayload = {
         server_id: ctx.trialPackage.server_id || ctx.defaultServerId,
         package_id: ctx.trialPackage.id,
-        trial_hours: 1,
+        trial_hours: trialHours,
         connections: 1,
         name: String(lead.name || 'Cliente').trim().slice(0, 80),
         email: candidateEmail,
         ...(cleanPhone ? { whatsapp: cleanPhone } : {}),
-        note: `Teste 1h gerado pelo ${activeReseller.bot_name || DEFAULT_BOT_NAME}`,
+        note: `Teste ${trialHours}h gerado pelo ${activeReseller.bot_name || DEFAULT_BOT_NAME}`,
       };
 
       let customer = null;
@@ -4607,7 +4622,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
         password: customer.password || '',
         domain: resolvedDomain,
       };
-      console.log(`🧪 [SIGMA TESTE 1H] Criado: ${createdUser.username} (#${createdUser.id || '-'}) | DNS: ${resolvedDomain || '-'}`);
+      console.log(`🧪 [SIGMA TESTE ${trialHours}H] Criado: ${createdUser.username} (#${createdUser.id || '-'}) | DNS: ${resolvedDomain || '-'}`);
     }
 
     lead.stage = 'TESTE';
@@ -4656,7 +4671,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     sendMetaCapiEvent(activeReseller, 'StartTrial', {
       lead,
       eventId: `trial_${lead.id}_${createdUser.username}`,
-      customData: { content_name: lead.chosen_app || 'Teste Grátis 1h' },
+      customData: { content_name: lead.chosen_app || `Teste Grátis ${trialHours}h` },
     }).catch(() => {});
 
     if (shouldDebitBot(activeReseller)) {
@@ -5829,7 +5844,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             Boolean(lead.natv_username && lead.natv_password) &&
             Number.isFinite(ageMin) &&
             ageMin >= 0 &&
-            ageMin < 60;
+                        ageMin < getTrialHoursForReseller(activeReseller) * 60;
 
           if (!testStillValid) {
             if (!isValidEmail(contactEmail)) {
@@ -7212,6 +7227,13 @@ async function runTestEndingCallToAction() {
     for (const reseller of resellersRes.rows) {
       if (!canUseBot(reseller)) continue;
 
+      const trialHours = getTrialHoursForReseller(reseller);
+      const trialLabel = getTrialLabelForReseller(reseller);
+      const endingSoonMin = trialHours * 60 - 15;
+      const endingMaxMin = trialHours * 60 - 1;
+      const endedMin = trialHours * 60;
+      const endedMaxMin = trialHours * 60 + 30;
+
       const mensalEffective = getEffectivePlanPrice(reseller, 1, 1);
       const mensalNormal = getResellerPrices(reseller)[1][1];
       const precoTexto =
@@ -7271,11 +7293,11 @@ async function runTestEndingCallToAction() {
            AND COALESCE(needs_human, false) = false
            AND phone IS NOT NULL
            AND test_created_at IS NOT NULL
-           AND test_created_at <= NOW() - INTERVAL '45 minutes'
-           AND test_created_at > NOW() - INTERVAL '59 minutes'
+           AND test_created_at <= NOW() - make_interval(mins => $2::int)
+           AND test_created_at > NOW() - make_interval(mins => $3::int)
          ORDER BY test_created_at ASC
          LIMIT 15`,
-        [reseller.id]
+        [reseller.id, endingSoonMin, endingMaxMin]
       );
 
       for (const lead of endingSoonRes.rows) {
@@ -7315,11 +7337,11 @@ async function runTestEndingCallToAction() {
            AND COALESCE(needs_human, false) = false
            AND phone IS NOT NULL
            AND test_created_at IS NOT NULL
-           AND test_created_at <= NOW() - INTERVAL '60 minutes'
-           AND test_created_at >= NOW() - INTERVAL '90 minutes'
+           AND test_created_at <= NOW() - make_interval(mins => $2::int)
+           AND test_created_at >= NOW() - make_interval(mins => $3::int)
          ORDER BY test_created_at ASC
          LIMIT 15`,
-        [reseller.id]
+        [reseller.id, endedMin, endedMaxMin]
       );
 
       for (const lead of endedNowRes.rows) {
@@ -7332,7 +7354,7 @@ async function runTestEndingCallToAction() {
             : '';
 
         const endedMsg =
-          `Oi${firstName ? `, ${firstName}` : ''}! 📺 Seu teste grátis de 1 hora acabou de encerrar.\n\n` +
+          `Oi${firstName ? `, ${firstName}` : ''}! 📺 Seu teste grátis de ${trialLabel} acabou de encerrar.\n\n` +
           `O que você achou? Se gostou e quiser continuar assistindo agora mesmo, o plano sai a partir de *${precoTexto}* — só me responder aqui que já gero o Pix e libero seu acesso automaticamente! 🚀`;
 
         const fallbackJid = isPhoneJid(lead.phone) ? phoneToLidCache.get(lead.phone)?.jid || '' : '';
