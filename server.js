@@ -6943,8 +6943,7 @@ async function initFollowupColumns() {
     `);
 
     await pool.query(`
-      ALTER TABLE leads
-      ADD COLUMN IF NOT EXISTS email TEXT,
+      
     
       ALTER TABLE leads
       ADD COLUMN IF NOT EXISTS email TEXT,
