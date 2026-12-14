@@ -5953,6 +5953,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
     inFlightMessages.delete(msgId);
     if (acquiredLeadLock) activeLeadLocks.delete(`${instance}:${remoteJid}`);
   }
+  }
 
 // ============================================================================
 // DECODIFICADOR PROTOBUF NATIVO PARA messages.edited (PeerDataOperation / PlaceholderResend)
@@ -9156,8 +9157,8 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
     }
     const { rows } = await pool.query(
            `SELECT l.id AS lead_id, l.phone, l.name, l.instance_name, l.reseller_id,
-              r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
-              lm.id AS msg_id, lm.content, lm.created_atu
+                           r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
+              lm.id AS msg_id, lm.content, lm.created_at
        FROM leads l
        JOIN resellers r ON r.id = l.reseller_id
        JOIN LATERAL (
@@ -9206,10 +9207,9 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
         summary.processed++;
       } catch (err) {
         console.error('❌ [RECUPERAÇÃO BANCO] Erro no lead', r.lead_id, err.message);
-       } finally {
-    inFlightMessages.delete(msgId);
-    activeLeadLocks.delete(`${instance}:${remoteJid}`);
-  } }
+             } finally {
+        inFlightMessages.delete(attemptKey);
+      }
       await new Promise((res) => setTimeout(res, 2500));
     }
   } catch (err) {
@@ -9235,7 +9235,7 @@ async function runMissedMessagesSweep() {
         const instRes = await pool.query(`
       SELECT wi.instance_name, wi.reseller_id,
              r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active
-      FROM whatsapp_instances wi
+     
       FROM whatsapp_instances wi
       JOIN resellers r ON r.id = wi.reseller_id
       WHERE COALESCE(r.bot_active, true) = true
