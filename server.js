@@ -2212,71 +2212,124 @@ async function createTestViaNotifique(reseller, lead) {
 
   const token = reseller.gestor_token.trim();
 
-  try {
-    const res = await fetch(`${NOTIFIQUE_API_BASE}/clientes/teste`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        whatsCliente: whats,
-        nomeCliente: String(lead?.name || 'Cliente').trim().slice(0, 80),
-        idServidor: serverId,
-        valorPadrao: true,
-        datasPadrao: true,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    console.log(`🧪 [NOTIFIQUE TESTE] Status ${res.status} | Resp:`, JSON.stringify(data).slice(0, 350));
+  const extractCreds = (source, fallbackData = {}) => {
+    const obj = typeof source === 'object' && source !== null ? source : {};
+    return {
+      clientId: Number(obj.id || obj.id_banco || obj.idBanco || fallbackData.id || fallbackData.id_banco || fallbackData.idBanco || 0),
+      username: String(obj.login || obj.usuario || obj.username || fallbackData.login || fallbackData.usuario || fallbackData.username || '').trim(),
+      password: String(obj.senha || obj.password || fallbackData.senha || fallbackData.password || '').trim(),
+      domain: String(obj.dominio || obj.dns || obj.host || obj.url || fallbackData.dominio || fallbackData.dns || '').trim(),
+    };
+  };
 
-    if (!res.ok) {
-      return { ok: false, error: data?.message || data?.erro || `Status ${res.status}` };
-    }
+  let clientId = 0;
+  let username = '';
+  let password = '';
+  let domain = '';
+  let lastError = 'Falha ao gerar teste no Notifique.';
 
-    const obj = typeof data?.cliente === 'object' && data.cliente !== null ? data.cliente : data;
-    let clientId = Number(obj?.id || obj?.id_banco || obj?.idBanco || data?.id || data?.id_banco || data?.idBanco || 0);
-    let username = String(
-      obj?.login || obj?.usuario || obj?.username || data?.login || data?.usuario || data?.username || ''
-    ).trim();
-    let password = String(obj?.senha || obj?.password || data?.senha || data?.password || '').trim();
-    let domain = String(obj?.dominio || obj?.dns || obj?.host || obj?.url || data?.dominio || data?.dns || '').trim();
-
-    if (!username || !password) {
-      await new Promise((r) => setTimeout(r, 1500));
-      const found = await findNotifiqueClientByWhats(token, whats);
-      if (found?.raw) {
-        clientId = clientId || found.id;
-        username = username || String(found.raw.login || found.raw.usuario || found.raw.username || '').trim();
-        password = password || String(found.raw.senha || found.raw.password || '').trim();
-        domain = domain || String(found.raw.dominio || found.raw.dns || found.raw.host || '').trim();
-      }
-    }
-
-    if (clientId > 0 && isValidEmail(lead?.email)) {
-      fetch(`${NOTIFIQUE_API_BASE}/clientes/${clientId}`, {
-        method: 'PATCH',
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(`${NOTIFIQUE_API_BASE}/clientes/teste`, {
+        method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          editar_email: true,
-          informacoes: { email: lead.email },
-          sincronizar: false,
+          whatsCliente: whats,
+          nomeCliente: String(lead?.name || 'Cliente').trim().slice(0, 80),
+          idServidor: serverId,
+          valorPadrao: true,
+          datasPadrao: true,
         }),
-      }).catch(() => {});
-    }
+      });
+      const data = await res.json().catch(() => ({}));
+      console.log(`🧪 [NOTIFIQUE TESTE TENTATIVA ${attempt}] Status ${res.status} | Resp:`, JSON.stringify(data).slice(0, 350));
 
-    if (!username) {
-      return { ok: false, error: 'Notifique não retornou o login criado.' };
-    }
+      if (res.ok) {
+        const obj = typeof data?.cliente === 'object' && data.cliente !== null ? data.cliente : data;
+        ({ clientId, username, password, domain } = extractCreds(obj, data));
 
-    return { ok: true, clientId, username, password, domain };
-  } catch (err) {
-    console.error('❌ [NOTIFIQUE TESTE] Exceção:', err.message);
-    return { ok: false, error: err.message };
+        if (!username || !password) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const found = await findNotifiqueClientByWhats(token, whats);
+          if (found?.raw) {
+            const c = extractCreds(found.raw);
+            clientId = clientId || found.id || c.clientId;
+            username = username || c.username;
+            password = password || c.password;
+            domain = domain || c.domain;
+          }
+        }
+        break;
+      }
+
+      lastError = data?.message || data?.erro || `Status ${res.status}`;
+
+      // Se deu 502/504, espera 3s e checa se o Notifique chegou a criar o teste antes de tentar de novo
+      if (res.status === 502 || res.status === 504) {
+        console.warn(`⚠️ [NOTIFIQUE TESTE] Timeout (${res.status}). Verificando se o teste foi criado para ${whats}...`);
+        await new Promise((r) => setTimeout(r, 3000));
+        const found = await findNotifiqueClientByWhats(token, whats);
+        if (found?.raw) {
+          const c = extractCreds(found.raw);
+          if (c.username) {
+            console.log(`✅ [NOTIFIQUE TESTE RECUPERADO] Teste já havia sido criado (${c.username}) mesmo após ${res.status}!`);
+            clientId = found.id || c.clientId;
+            username = c.username;
+            password = c.password;
+            domain = c.domain;
+            break;
+          }
+        }
+        if (attempt < 2) {
+          console.log(`🔄 [NOTIFIQUE TESTE] Não encontrado após ${res.status}. Fazendo tentativa 2...`);
+          continue;
+        }
+      }
+
+      return { ok: false, error: lastError };
+    } catch (err) {
+      lastError = err.message;
+      console.error(`❌ [NOTIFIQUE TESTE TENTATIVA ${attempt}] Exceção:`, err.message);
+      await new Promise((r) => setTimeout(r, 3000));
+      const found = await findNotifiqueClientByWhats(token, whats).catch(() => null);
+      if (found?.raw) {
+        const c = extractCreds(found.raw);
+        if (c.username) {
+          clientId = found.id || c.clientId;
+          username = c.username;
+          password = c.password;
+          domain = c.domain;
+          break;
+        }
+      }
+      if (attempt < 2) continue;
+      return { ok: false, error: lastError };
+    }
   }
+
+  if (clientId > 0 && isValidEmail(lead?.email)) {
+    fetch(`${NOTIFIQUE_API_BASE}/clientes/${clientId}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        editar_email: true,
+        informacoes: { email: lead.email },
+        sincronizar: false,
+      }),
+    }).catch(() => {});
+  }
+
+  if (!username) {
+    return { ok: false, error: lastError || 'Notifique não retornou o login criado.' };
+  }
+
+  return { ok: true, clientId, username, password, domain };
 }
 
 async function findNotifiqueClientByUsername(token, username) {
@@ -3081,12 +3134,14 @@ ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE
 - Sempre que o cliente for usar o *CLOUDDY* (Samsung/LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
   1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
   2. Assim que avisar que instalou (e tiver informado um e-mail válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\`.
-  3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
+    3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
      Seu acesso Clouddy já foi criado e a lista já está configurada! 📺
      Basta abrir o *Clouddy* na sua TV e entrar com estes dados:
 
      E-mail: [clouddy_email]
      Senha: [clouddy_password]
+
+     ⚠️ *Aviso importante:* O aplicativo Clouddy possui uma taxa própria de licença de *R$ 22,00 por ano* (paga uma única vez por ano para ativar o aplicativo após o período de teste).
 
 ROTEIRO DE TVS ANTIGAS (MANTENDO PASSO A PASSO COM OS NOVOS DNS):
 1) SAMSUNG MAIS ANTIGA (menu preto, séries J e H — via Develop ou DNS):
@@ -5814,7 +5869,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
                 ok: true,
                 clouddy_email: clouddyRes.clouddyEmail || clouddyRes.email,
                 clouddy_password: clouddyRes.clouddyPassword || clouddyRes.password,
-                instrucao: 'Envie exatamente este clouddy_email e clouddy_password para o cliente digitar no app Clouddy da TV e entrar, SEM colocar asteriscos em volta do e-mail ou senha. NÃO chame chamar_humano.',
+                                instrucao: 'Envie exatamente este clouddy_email e clouddy_password para o cliente digitar no app Clouddy da TV e entrar, SEM colocar asteriscos em volta do e-mail ou senha. Inclua obrigatoriamente o aviso de que o aplicativo Clouddy tem um custo adicional anual de R$ 22,00 para ativar a licença do app. NÃO chame chamar_humano.',
               });
             } else {
               toolResult = JSON.stringify({
