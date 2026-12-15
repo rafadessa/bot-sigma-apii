@@ -1885,9 +1885,11 @@ app.post('/api/wallet/recharge', auth, async (req, res) => {
   if (!MP_ACCESS_TOKEN) return res.status(500).json({ error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado.' });
 
   try {
-    const payerEmail = req.user.email?.endsWith('.jose')
-      ? req.user.email.replace(/\.jose$/, '.com')
-      : (req.user.email || 'cliente@josebot.com');
+        const rawEmail = String(req.user.email || '').trim().toLowerCase();
+    const normalizedEmail = rawEmail.replace(/\.(jose|sergio)$/i, '.com');
+    const payerEmail = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(normalizedEmail)
+      ? normalizedEmail
+      : 'recarga@sergiobot.com';
 
     const mpRes = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
