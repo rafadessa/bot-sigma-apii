@@ -9046,6 +9046,47 @@ app.get('/admin-secreto', async (req, res) => {
       <div class="card green"><small>Total em Carteiras</small><strong>R$ ${formatBRL(totalWallet)}</strong></div>
       <div class="card"><small>Vendas (30 dias)</small><strong>${totalSales30d}</strong></div>
     </div>
+        <div class="card" style="margin-bottom:18px;border-color:rgba(234,179,8,.35)">
+      <div style="font-weight:700;color:#eab308;margin-bottom:10px">🔄 Transferir Saldo e Dados entre Revendas</div>
+      <label style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">1. Revenda de ORIGEM (vai sair daqui):</label>
+      <select id="fromReseller" style="width:100%;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px">
+        <option value="">Selecione a revenda antiga...</option>
+        ${optionsHtml}
+      </select>
+      <label style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">2. Revenda de DESTINO (vai receber):</label>
+      <select id="toReseller" style="width:100%;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px">
+        <option value="">Selecione a revenda nova...</option>
+        ${optionsHtml}
+      </select>
+      <div style="display:flex;flex-direction:column;gap:6px;font-size:13px;margin-bottom:12px">
+        <label><input type="checkbox" id="chkBal" checked /> Transferir saldo da carteira (R$)</label>
+        <label><input type="checkbox" id="chkData" checked /> Transferir leads, histórico, vendas e clientes do gestor</label>
+        <label><input type="checkbox" id="chkCfg" checked /> Copiar configurações (Mercado Pago, preços, apps, suporte)</label>
+      </div>
+      <button onclick="transferReseller()" style="width:100%;padding:12px;border:none;border-radius:10px;background:#eab308;color:#000;font-weight:700;font-size:14px;cursor:pointer">Transferir Agora</button>
+    </div>
+    <script>
+      async function transferReseller() {
+        const from_id = document.getElementById('fromReseller').value;
+        const to_id = document.getElementById('toReseller').value;
+        if (!from_id || !to_id || from_id === to_id) return alert('Selecione duas revendas diferentes.');
+        if (!confirm('Confirma transferir os dados e o saldo selecionados para a revenda de destino?')) return;
+        const r = await fetch('/admin-secreto/transferir?key=${encodeURIComponent(providedKey)}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            from_id,
+            to_id,
+            move_balance: document.getElementById('chkBal').checked,
+            move_data: document.getElementById('chkData').checked,
+            move_config: document.getElementById('chkCfg').checked
+          })
+        });
+        const d = await r.json();
+        alert(d.message || d.error || 'Concluído');
+        if (d.success) location.reload();
+      }
+    </script>
     ${listHtml || '<p style="color:#9ca3af">Nenhuma revenda cadastrada.</p>'}
   </div>
 </body>
