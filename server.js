@@ -9979,5 +9979,440 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ [UNCAUGHT EXCEPTION]:', err);
 });
 
+
+// ============================================================================
+// MÓDULO ADS GERENCIADO (ADS DO JOSÉ / ADS DO SÉRGIO)
+// - Página Ponte (/ir/:resellerId) com Pixel da BM Master
+// - WhatsApp dedicado de vendas (ads_whatsapp)
+// - Integração direta Meta Marketing API (duplica conjunto modelo + liga/pausa)
+// - Cobrança automática na carteira: valor gasto na Meta + 15% (a cada 15 min)
+// - Pausa automática se o saldo atingir a reserva mínima (R$ 10,00)
+//
+// ONDE COLAR: Cole este bloco inteiro no final do server.js,
+// logo ACIMA de: const PORT = process.env.PORT || 3000;
+// ============================================================================
+
+const META_SYSTEM_USER_TOKEN = (process.env.META_SYSTEM_USER_TOKEN || '').trim();
+const META_AD_ACCOUNT_ID = (process.env.META_AD_ACCOUNT_ID || '').trim();
+const META_TEMPLATE_ADSET_ID = (process.env.META_TEMPLATE_ADSET_ID || '').trim();
+const META_TEMPLATE_AD_ID = (process.env.META_TEMPLATE_AD_ID || '').trim();
+const META_MASTER_PIXEL_ID = (process.env.META_MASTER_PIXEL_ID || '').trim();
+const META_ADS_FEE_MULTIPLIER = Number(process.env.META_ADS_FEE_MULTIPLIER || 1.15); // Gasto + 15%
+const META_ADS_MIN_RESERVE = Number(process.env.META_ADS_MIN_RESERVE || 10); // Reserva mínima na carteira (R$)
+
+async function initManagedAdsTable() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS reseller_ads_campaigns (
+        reseller_id UUID PRIMARY KEY,
+        ads_whatsapp TEXT,
+        adset_id TEXT,
+        ad_id TEXT,
+        daily_budget NUMERIC(10,2) DEFAULT 30,
+        status TEXT DEFAULT 'PAUSED',
+        last_billed_date TEXT,
+        last_billed_spend NUMERIC(10,2) DEFAULT 0,
+        total_billed NUMERIC(12,2) DEFAULT 0,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    console.log('✅ Tabela reseller_ads_campaigns verificada com sucesso.');
+  } catch (err) {
+    console.error('❌ [INIT MANAGED ADS]:', err.message);
+  }
+}
+initManagedAdsTable();
+
+function getTodayBrKey() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+async function metaGraphRequest(endpoint, method = 'GET', bodyObj = null) {
+  if (!META_SYSTEM_USER_TOKEN) {
+    return { ok: false, error: 'META_SYSTEM_USER_TOKEN não configurado no EasyPanel.' };
+  }
+  const sep = endpoint.includes('?') ? '&' : '?';
+  const url = `https://graph.facebook.com/v21.0/${endpoint.replace(/^\/+/, '')}${sep}access_token=${encodeURIComponent(META_SYSTEM_USER_TOKEN)}`;
+
+  try {
+    const opts = { method };
+    if (bodyObj && method !== 'GET') {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(bodyObj);
+    }
+    const res = await fetchWithTimeout(url, opts, 20000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data?.error?.message || `Meta API retornou HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: msg, data };
+    }
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// ==========================================
+// 1. PÁGINA PONTE (/ir/:resellerId)
+// ==========================================
+app.get('/ir/:resellerId', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT r.name, r.bot_name, r.support_whatsapp, c.ads_whatsapp
+       FROM resellers r
+       LEFT JOIN reseller_ads_campaigns c ON c.reseller_id = r.id
+       WHERE r.id = $1
+       LIMIT 1`,
+      [req.params.resellerId]
+    );
+    const row = r.rows[0];
+    // Prioriza o WhatsApp de vendas configurado no Ads; usa support_whatsapp apenas como fallback
+    const rawPhone = row?.ads_whatsapp || row?.support_whatsapp || '';
+    const digits = String(rawPhone).replace(/\D/g, '');
+    if (digits.length < 10) {
+      return res
+        .status(404)
+        .send('<html><body style="background:#0b0f14;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh"><h3>Atendimento temporariamente indisponível.</h3></body></html>');
+    }
+
+    const phone = digits.length <= 11 ? `55${digits}` : digits;
+    const msg = encodeURIComponent('Olá! Vim pelo anúncio e quero fazer o teste grátis.');
+    const waUrl = `https://wa.me/${phone}?text=${msg}`;
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Atendimento Oficial</title>
+  ${
+    META_MASTER_PIXEL_ID
+      ? `<script>
+    !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+    n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
+    n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
+    t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,
+    document,'script','https://connect.facebook.net/en_US/fbevents.js');
+    fbq('init', '${META_MASTER_PIXEL_ID}');
+    fbq('track', 'PageView');
+    fbq('track', 'Contact');
+  </script>`
+      : ''
+  }
+  <style>
+    body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b0f14;color:#f3f4f6;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:20px}
+    .box{width:100%;max-width:360px;background:#131a22;padding:28px;border-radius:16px;border:1px solid rgba(255,255,255,.1);box-shadow:0 20px 50px rgba(0,0,0,.4)}
+    .btn{display:inline-block;margin-top:16px;padding:14px 24px;background:#25D366;color:#052e16;font-weight:700;text-decoration:none;border-radius:12px;width:100%;box-sizing:border-box;font-size:15px}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2 style="margin:0 0 8px">Conectando ao WhatsApp...</h2>
+    <p style="color:#9ca3af;font-size:14px;margin:0">Aguarde um segundo ou toque no botão abaixo para iniciar seu teste grátis.</p>
+    <a class="btn" href="${waUrl}">Abrir WhatsApp Agora</a>
+  </div>
+  <script>setTimeout(() => { window.location.href = "${waUrl}"; }, 900);</script>
+</body>
+</html>`);
+  } catch (err) {
+    console.error('❌ [GET /ir/:resellerId]:', err.message);
+    res.status(500).send('Erro ao redirecionar.');
+  }
+});
+
+// ==========================================
+// 2. ROTAS DO PAINEL (STATUS, CONFIG, LIGAR E PAUSAR)
+// ==========================================
+app.get('/api/ads/managed/status', auth, async (req, res) => {
+  try {
+    const [resellerRes, campRes] = await Promise.all([
+      pool.query('SELECT id, name, wallet_balance, support_whatsapp FROM resellers WHERE id = $1', [req.user.id]),
+      pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
+    ]);
+    const reseller = resellerRes.rows[0] || {};
+    const camp = campRes.rows[0] || {};
+
+    res.json({
+      configured_on_server: Boolean(META_SYSTEM_USER_TOKEN && META_TEMPLATE_ADSET_ID),
+      fee_percent: Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100),
+      min_reserve: META_ADS_MIN_RESERVE,
+      bridge_url: `${BASE_URL}/ir/${req.user.id}`,
+      wallet_balance: Number(reseller.wallet_balance || 0),
+      ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
+      daily_budget: Number(camp.daily_budget || 30),
+      status: camp.status || 'PAUSED',
+      adset_id: camp.adset_id || null,
+      last_billed_spend: Number(camp.last_billed_spend || 0),
+      total_billed: Number(camp.total_billed || 0),
+    });
+  } catch (err) {
+    console.error('❌ [GET /api/ads/managed/status]:', err.message);
+    res.status(500).json({ error: 'Erro ao carregar status do Ads gerenciado.' });
+  }
+});
+
+app.post('/api/ads/managed/config', auth, async (req, res) => {
+  const cleanWhats = String(req.body?.ads_whatsapp || '').replace(/\D/g, '');
+  const budget = Number(String(req.body?.daily_budget || 30).replace(',', '.'));
+
+  if (cleanWhats.length < 10) {
+    return res.status(400).json({ error: 'Informe um número de WhatsApp de vendas válido (com DDD).' });
+  }
+  if (!Number.isFinite(budget) || budget < 10) {
+    return res.status(400).json({ error: 'O orçamento diário mínimo é R$ 10,00.' });
+  }
+
+  try {
+    await pool.query(
+      `INSERT INTO reseller_ads_campaigns (reseller_id, ads_whatsapp, daily_budget, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (reseller_id) DO UPDATE SET
+         ads_whatsapp = EXCLUDED.ads_whatsapp,
+         daily_budget = EXCLUDED.daily_budget,
+         updated_at = NOW()`,
+      [req.user.id, cleanWhats, budget]
+    );
+    res.json({
+      success: true,
+      ads_whatsapp: cleanWhats,
+      daily_budget: budget,
+      bridge_url: `${BASE_URL}/ir/${req.user.id}`,
+    });
+  } catch (err) {
+    console.error('❌ [POST /api/ads/managed/config]:', err.message);
+    res.status(500).json({ error: 'Erro ao salvar configurações do Ads.' });
+  }
+});
+
+app.post('/api/ads/managed/start', auth, async (req, res) => {
+  try {
+    if (!META_SYSTEM_USER_TOKEN || !META_TEMPLATE_ADSET_ID) {
+      return res.status(400).json({ error: 'Integração Meta Ads Master ainda não configurada no servidor.' });
+    }
+
+    const [resellerRes, campRes] = await Promise.all([
+      pool.query('SELECT * FROM resellers WHERE id = $1', [req.user.id]),
+      pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
+    ]);
+    const reseller = resellerRes.rows[0];
+    const camp = campRes.rows[0] || {};
+
+    const cleanWhats = String(req.body?.ads_whatsapp || camp.ads_whatsapp || '').replace(/\D/g, '');
+    const budget = Number(String(req.body?.daily_budget || camp.daily_budget || 30).replace(',', '.'));
+
+    if (cleanWhats.length < 10) {
+      return res.status(400).json({ error: 'Salve primeiro o WhatsApp de vendas que vai receber os leads.' });
+    }
+    if (!Number.isFinite(budget) || budget < 10) {
+      return res.status(400).json({ error: 'O orçamento diário mínimo é R$ 10,00.' });
+    }
+
+    const minNeeded = budget + META_ADS_MIN_RESERVE;
+    if (!isVipReseller(reseller) && Number(reseller.wallet_balance || 0) < minNeeded) {
+      return res.status(400).json({
+        error: `Saldo insuficiente. Para rodar R$ ${formatBRL(budget)}/dia, tenha pelo menos R$ ${formatBRL(minNeeded)} na carteira (inclui R$ ${formatBRL(META_ADS_MIN_RESERVE)} de reserva para o bot responder os leads).`,
+      });
+    }
+
+    const budgetCents = Math.round(budget * 100);
+    let adsetId = camp.adset_id || '';
+    let adId = camp.ad_id || '';
+
+    // 1. Se ainda não tem conjunto de anúncios na Meta, duplica o conjunto modelo
+    if (!adsetId) {
+      const copyRes = await metaGraphRequest(`${META_TEMPLATE_ADSET_ID}/copies`, 'POST', {
+        deep_copy: true,
+        rename_options: {
+          rename_prefix: `[${String(reseller.name || 'Revenda').slice(0, 20)}] `,
+        },
+        status_option: 'PAUSED',
+      });
+      if (!copyRes.ok || !copyRes.data?.copied_adset_id) {
+        return res.status(400).json({
+          error: `Meta recusou duplicar o conjunto modelo: ${copyRes.error || 'verifique META_TEMPLATE_ADSET_ID'}`,
+        });
+      }
+      adsetId = String(copyRes.data.copied_adset_id);
+
+      // Atualiza orçamento e ativa o novo conjunto
+      const updRes = await metaGraphRequest(adsetId, 'POST', {
+        daily_budget: budgetCents,
+        status: 'ACTIVE',
+      });
+      if (!updRes.ok) {
+        return res.status(400).json({ error: `Erro ao ativar conjunto na Meta: ${updRes.error}` });
+      }
+    } else {
+      // 2. Se já existe conjunto, apenas atualiza orçamento e ativa
+      const updRes = await metaGraphRequest(adsetId, 'POST', {
+        daily_budget: budgetCents,
+        status: 'ACTIVE',
+      });
+      if (!updRes.ok) {
+        return res.status(400).json({ error: `Erro ao reativar conjunto na Meta: ${updRes.error}` });
+      }
+    }
+
+    await pool.query(
+      `INSERT INTO reseller_ads_campaigns
+         (reseller_id, ads_whatsapp, adset_id, ad_id, daily_budget, status, last_billed_date, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, NOW())
+       ON CONFLICT (reseller_id) DO UPDATE SET
+         ads_whatsapp = EXCLUDED.ads_whatsapp,
+         adset_id = EXCLUDED.adset_id,
+         ad_id = COALESCE(EXCLUDED.ad_id, reseller_ads_campaigns.ad_id),
+         daily_budget = EXCLUDED.daily_budget,
+         status = 'ACTIVE',
+         updated_at = NOW()`,
+      [req.user.id, cleanWhats, adsetId, adId || null, budget, getTodayBrKey()]
+    );
+
+    res.json({
+      success: true,
+      status: 'ACTIVE',
+      adset_id: adsetId,
+      daily_budget: budget,
+      bridge_url: `${BASE_URL}/ir/${req.user.id}`,
+      message: `Anúncio ativado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
+    });
+  } catch (err) {
+    console.error('❌ [POST /api/ads/managed/start]:', err.message);
+    res.status(500).json({ error: 'Erro interno ao iniciar campanha.' });
+  }
+});
+
+app.post('/api/ads/managed/pause', auth, async (req, res) => {
+  try {
+    const campRes = await pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]);
+    const camp = campRes.rows[0];
+    if (!camp?.adset_id) {
+      return res.status(400).json({ error: 'Nenhuma campanha ativa encontrada.' });
+    }
+
+    const pauseRes = await metaGraphRequest(camp.adset_id, 'POST', { status: 'PAUSED' });
+    if (!pauseRes.ok) {
+      return res.status(400).json({ error: `Meta recusou pausar: ${pauseRes.error}` });
+    }
+
+    await pool.query(
+      `UPDATE reseller_ads_campaigns SET status = 'PAUSED', updated_at = NOW() WHERE reseller_id = $1`,
+      [req.user.id]
+    );
+    res.json({ success: true, status: 'PAUSED', message: 'Campanha pausada com sucesso!' });
+  } catch (err) {
+    console.error('❌ [POST /api/ads/managed/pause]:', err.message);
+    res.status(500).json({ error: 'Erro interno ao pausar campanha.' });
+  }
+});
+
+// ==========================================
+// 3. ROBÔ DE COBRANÇA (+15%) E PAUSA POR SALDO BAIXO (A CADA 15 MIN)
+// ==========================================
+let managedAdsBillingRunning = false;
+
+async function runManagedAdsBilling() {
+  if (managedAdsBillingRunning || !META_SYSTEM_USER_TOKEN) return;
+  managedAdsBillingRunning = true;
+
+  try {
+    const todayKey = getTodayBrKey();
+    const { rows } = await pool.query(`
+      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.bot_name, r.natv_api_key
+      FROM reseller_ads_campaigns c
+      JOIN resellers r ON r.id = c.reseller_id
+      WHERE c.status = 'ACTIVE'
+        AND c.adset_id IS NOT NULL
+        AND TRIM(c.adset_id) <> ''
+    `);
+
+    for (const row of rows) {
+      try {
+        // 1. Consulta gasto real de hoje na Meta
+        const insRes = await metaGraphRequest(
+          `${row.adset_id}/insights?fields=spend&date_preset=today`,
+          'GET'
+        );
+        if (!insRes.ok) continue;
+
+        const currentSpend = Number(insRes.data?.data?.[0]?.spend || 0);
+        const prevDate = row.last_billed_date || todayKey;
+        const prevSpend = prevDate === todayKey ? Number(row.last_billed_spend || 0) : 0;
+        const deltaSpend = Number((currentSpend - prevSpend).toFixed(2));
+
+        let currentWallet = Number(row.wallet_balance || 0);
+
+        // 2. Debita o gasto real + 15% direto da carteira do revendedor
+        if (deltaSpend >= 0.05) {
+          const chargeAmount = Number((deltaSpend * META_ADS_FEE_MULTIPLIER).toFixed(2));
+          if (!isVipReseller(row)) {
+            await debitWallet(
+              row.reseller_id,
+              chargeAmount,
+              'ads',
+              `Consumo Ads (Meta R$ ${formatBRL(deltaSpend)} + 15%)`
+            );
+            currentWallet = Math.max(0, currentWallet - chargeAmount);
+          }
+
+          await pool.query(
+            `UPDATE reseller_ads_campaigns
+             SET last_billed_date = $1,
+                 last_billed_spend = $2,
+                 total_billed = COALESCE(total_billed, 0) + $3,
+                 updated_at = NOW()
+             WHERE reseller_id = $4`,
+            [todayKey, currentSpend, chargeAmount, row.reseller_id]
+          );
+          console.log(
+            `💸 [ADS BILLING] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta: R$ ${formatBRL(deltaSpend)} | Debitado (+15%): R$ ${formatBRL(chargeAmount)} | Saldo restante: R$ ${formatBRL(currentWallet)}`
+          );
+        } else if (prevDate !== todayKey) {
+          await pool.query(
+            `UPDATE reseller_ads_campaigns SET last_billed_date = $1, last_billed_spend = 0, updated_at = NOW() WHERE reseller_id = $2`,
+            [todayKey, row.reseller_id]
+          );
+        }
+
+        // 3. Pausa automática se o saldo atingir a reserva mínima (R$ 10,00)
+        if (!isVipReseller(row) && currentWallet <= META_ADS_MIN_RESERVE) {
+          await metaGraphRequest(row.adset_id, 'POST', { status: 'PAUSED' });
+          await pool.query(
+            `UPDATE reseller_ads_campaigns SET status = 'PAUSED_NO_BALANCE', updated_at = NOW() WHERE reseller_id = $1`,
+            [row.reseller_id]
+          );
+          console.warn(`⏸️ [ADS PAUSADO] Revenda ${String(row.reseller_id).slice(0, 8)} pausada por saldo baixo (R$ ${formatBRL(currentWallet)}).`);
+
+          const notifyDigits = String(row.support_whatsapp || row.ads_whatsapp || '').replace(/\D/g, '');
+          if (notifyDigits.length >= 10) {
+            const instName = await resolveSalesInstanceName(row.reseller_id, null);
+            const notifyPhone = notifyDigits.length <= 11 ? `55${notifyDigits}` : notifyDigits;
+            const alertMsg =
+              `⏸️ *Anúncio Pausado por Saldo Baixo*\n\n` +
+              `Seu saldo na carteira chegou a *R$ ${formatBRL(currentWallet)}* (reserva de segurança para o ${row.bot_name || 'bot'} continuar respondendo seus clientes).\n\n` +
+              `Recarregue sua carteira no painel e clique em *Ativar Anúncio* novamente para voltar a receber leads! 🚀`;
+            await sendWhatsAppText(instName, notifyPhone, alertMsg).catch(() => {});
+          }
+        }
+      } catch (itemErr) {
+        console.error(`❌ [ADS BILLING ITEM ${row.reseller_id}]:`, itemErr.message);
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } catch (err) {
+    console.error('❌ [RUN MANAGED ADS BILLING]:', err.message);
+  } finally {
+    managedAdsBillingRunning = false;
+  }
+}
+
+setInterval(runManagedAdsBilling, 15 * 60 * 1000);
+
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
