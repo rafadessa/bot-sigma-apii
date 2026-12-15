@@ -9008,7 +9008,7 @@ app.get('/admin-secreto', async (req, res) => {
           </div>`;
       })
       .join('');
-
+const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || r.email || r.id).replace(/</g, '&lt;')} — R$ ${formatBRL(r.wallet_balance)}</option>`).join('');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
 <html lang="pt-BR">
