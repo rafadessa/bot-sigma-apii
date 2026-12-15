@@ -8524,7 +8524,12 @@ app.get('/pix/:id', (req, res) => {
   const qrImg = entry.qrCodeBase64
     ? `<img src="data:image/png;base64,${entry.qrCodeBase64}" alt="QR Code Pix" style="width:220px;height:220px;border-radius:12px;background:#fff;padding:10px;margin:14px auto;display:block" />`
     : '';
-
+    const optionsHtml = rows
+      .map((r) => {
+        const label = `${String(r.name || 'Sem nome').replace(/</g, '&lt;')} — R$ ${formatBRL(r.wallet_balance)} (${String(r.email || '').replace(/</g, '&lt;')})`;
+        return `<option value="${r.id}">${label}</option>`;
+      })
+      .join('');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html>
 <html lang="pt-BR">
