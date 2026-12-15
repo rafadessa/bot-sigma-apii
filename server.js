@@ -8939,44 +8939,55 @@ app.post('/admin-secreto/transferir', async (req, res) => {
 });
 // Vincular campanha/conjunto Meta existente a um revendedor (/admin-secreto)
 app.post('/api/admin/ads/link-campaign', async (req, res) => {
+  const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
+  const providedKey = String(
+    req.query.key || req.query.token || req.body?.key || req.header('x-admin-token') || ''
+  ).trim();
+  if (providedKey !== secretKey) {
+    return res.status(403).json({ ok: false, error: 'Acesso negado' });
+  }
+
   try {
     const {
       reseller_id,
       meta_campaign_id,
       meta_adset_id,
+      adset_id,
       ads_whatsapp,
       status
     } = req.body || {};
 
-    if (!reseller_id || !meta_adset_id) {
+    const finalAdsetId = String(meta_adset_id || adset_id || '').trim();
+    if (!reseller_id || !finalAdsetId) {
       return res.status(400).json({
         ok: false,
-        error: 'Selecione o revendedor e informe o ID do conjunto de anúncios (meta_adset_id).'
+        error: 'Selecione o revendedor e informe o ID do conjunto de anúncios (adset_id).'
       });
     }
 
     const cleanWhatsapp = String(ads_whatsapp || '').replace(/\D/g, '');
     const cleanCampaignId = String(meta_campaign_id || '').trim() || null;
-    const cleanAdsetId = String(meta_adset_id).trim();
     const validStatus = status === 'PAUSED' ? 'PAUSED' : 'ACTIVE';
 
     await pool.query(
       `INSERT INTO reseller_ads_campaigns (
         reseller_id,
         meta_campaign_id,
+        adset_id,
         meta_adset_id,
         ads_whatsapp,
         status,
         updated_at
       )
-      VALUES ($1, $2, $3, NULLIF($4, ''), $5, NOW())
+      VALUES ($1, $2, $3, $3, NULLIF($4, ''), $5, NOW())
       ON CONFLICT (reseller_id) DO UPDATE SET
         meta_campaign_id = COALESCE(EXCLUDED.meta_campaign_id, reseller_ads_campaigns.meta_campaign_id),
+        adset_id = EXCLUDED.adset_id,
         meta_adset_id = EXCLUDED.meta_adset_id,
         ads_whatsapp = COALESCE(EXCLUDED.ads_whatsapp, reseller_ads_campaigns.ads_whatsapp),
         status = EXCLUDED.status,
         updated_at = NOW()`,
-      [reseller_id, cleanCampaignId, cleanAdsetId, cleanWhatsapp, validStatus]
+      [reseller_id, cleanCampaignId, finalAdsetId, cleanWhatsapp, validStatus]
     );
 
     return res.json({ ok: true });
@@ -8985,6 +8996,7 @@ app.post('/api/admin/ads/link-campaign', async (req, res) => {
     return res.status(500).json({ ok: false, error: err.message });
   }
 });
+
 app.get('/admin-secreto', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(req.query.key || '').trim();
@@ -9021,7 +9033,7 @@ app.get('/admin-secreto', async (req, res) => {
         COALESCE(r.wallet_balance, 0) AS wallet_balance,
         COALESCE(r.natv_credits, 0) AS natv_credits,
         COALESCE(r.bot_active, true) AS bot_active,
-                r.natv_api_key, r.gestor_provider, r.gestor_token,
+        r.natv_api_key, r.gestor_provider, r.gestor_token,
         r.trial_expires_at,
         r.trial_used,
         COALESCE(s.sales, 0) AS sales_30d,
@@ -9064,12 +9076,21 @@ app.get('/admin-secreto', async (req, res) => {
               <span>Créditos NATV: <b>${Number(r.natv_credits || 0)}</b></span>
               <span>Vendas 30d: <b>${r.sales_30d}</b></span>
               <span>Testes 30d: <b>${r.tests_30d}</b></span>
-                         <span>WhatsApp: <b>${r.wa_instances > 0 ? '✅' : '❌'}</b></span><span>API (${r.gestor_provider || 'natv'}): <b>${r.gestor_token || r.natv_api_key || '-'}</b></span>
+              <span>WhatsApp: <b>${r.wa_instances > 0 ? '✅' : '❌'}</b></span>
+              <span>API (${r.gestor_provider || 'natv'}): <b>${r.gestor_token || r.natv_api_key || '-'}</b></span>
             </div>
           </div>`;
       })
       .join('');
-const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || r.email || r.id).replace(/</g, '&lt;')} — R$ ${formatBRL(r.wallet_balance)}</option>`).join('');
+
+    const optionsHtml = rows
+      .map((r) => `<option value="${r.id}">${String(r.name || r.email || r.id).replace(/</g, '&lt;')} — R$ ${formatBRL(r.wallet_balance)}</option>`)
+      .join('');
+
+    const optionsAdsHtml = rows
+      .map((r) => `<option value="${r.id}">${String(r.name || r.email || r.id).replace(/</g, '&lt;')} (${r.id})</option>`)
+      .join('');
+
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
 <html lang="pt-BR">
@@ -9107,7 +9128,8 @@ const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || 
       <div class="card green"><small>Total em Carteiras</small><strong>R$ ${formatBRL(totalWallet)}</strong></div>
       <div class="card"><small>Vendas (30 dias)</small><strong>${totalSales30d}</strong></div>
     </div>
-        <div class="card" style="margin-bottom:18px;border-color:rgba(234,179,8,.35)">
+
+    <div class="card" style="margin-bottom:18px;border-color:rgba(234,179,8,.35)">
       <div style="font-weight:700;color:#eab308;margin-bottom:10px">🔄 Transferir Saldo e Dados entre Revendas</div>
       <label style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">1. Revenda de ORIGEM (vai sair daqui):</label>
       <select id="fromReseller" style="width:100%;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px">
@@ -9126,133 +9148,38 @@ const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || 
       </div>
       <button onclick="transferReseller()" style="width:100%;padding:12px;border:none;border-radius:10px;background:#eab308;color:#000;font-weight:700;font-size:14px;cursor:pointer">Transferir Agora</button>
     </div>
-    <!-- BLOCO COMPLETO: VINCULAR CAMPANHA META + SCRIPT DO /ADMIN-SECRETO -->
-<div id="adminAdsLinkCard" style="background:#141820; border:1px solid #2a3142; border-radius:14px; padding:16px; margin-top:16px;">
-  <h3 style="color:#f5c542; margin:0 0 12px 0; font-size:16px;">
-    🔗 Vincular Campanha Meta (Ads)
-  </h3>
 
-  <label for="adsLinkResellerId" style="display:block; color:#cbd5e1; font-size:13px; margin-bottom:4px;">
-    1. Selecione o Revendedor:
-  </label>
-  <select id="adsLinkResellerId" style="width:100%; padding:10px; border-radius:8px; background:#0d1117; color:#fff; border:1px solid #2a3142; margin-bottom:12px;">
-    <option value="">Selecione a revenda...</option>
-  </select>
+    <div id="adminAdsLinkCard" class="card" style="margin-bottom:18px;border-color:rgba(234,179,8,.35)">
+      <div style="font-weight:700;color:#eab308;margin-bottom:10px">🔗 Vincular Campanha Meta (Ads)</div>
 
-  <label for="adsLinkAdsetId" style="display:block; color:#cbd5e1; font-size:13px; margin-bottom:4px;">
-    2. ID do Conjunto de Anúncios (meta_adset_id) *:
-  </label>
-  <input id="adsLinkAdsetId" type="text" inputmode="numeric" placeholder="Ex: 120214589632145" style="width:100%; box-sizing:border-box; padding:10px; border-radius:8px; background:#0d1117; color:#fff; border:1px solid #2a3142; margin-bottom:12px;" />
+      <label for="adsLinkResellerId" style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">1. Selecione o Revendedor:</label>
+      <select id="adsLinkResellerId" style="width:100%;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px">
+        <option value="">Selecione a revenda...</option>
+        ${optionsAdsHtml}
+      </select>
 
-  <label for="adsLinkCampaignId" style="display:block; color:#cbd5e1; font-size:13px; margin-bottom:4px;">
-    3. ID da Campanha (meta_campaign_id) (opcional):
-  </label>
-  <input id="adsLinkCampaignId" type="text" inputmode="numeric" placeholder="Ex: 120214589632100" style="width:100%; box-sizing:border-box; padding:10px; border-radius:8px; background:#0d1117; color:#fff; border:1px solid #2a3142; margin-bottom:12px;" />
+      <label for="adsLinkAdsetId" style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">2. ID do Conjunto de Anúncios (adset_id) *:</label>
+      <input id="adsLinkAdsetId" type="text" inputmode="numeric" placeholder="Ex: 120214589632145" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px" />
 
-  <label for="adsLinkWhatsapp" style="display:block; color:#cbd5e1; font-size:13px; margin-bottom:4px;">
-    4. WhatsApp de Vendas da Campanha (com 55 + DDD):
-  </label>
-  <input id="adsLinkWhatsapp" type="tel" placeholder="Ex: 5551999999999" style="width:100%; box-sizing:border-box; padding:10px; border-radius:8px; background:#0d1117; color:#fff; border:1px solid #2a3142; margin-bottom:12px;" />
+      <label for="adsLinkCampaignId" style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">3. ID da Campanha (opcional):</label>
+      <input id="adsLinkCampaignId" type="text" inputmode="numeric" placeholder="Ex: 120214589632100" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px" />
 
-  <label for="adsLinkStatus" style="display:block; color:#cbd5e1; font-size:13px; margin-bottom:4px;">
-    5. Status Inicial:
-  </label>
-  <select id="adsLinkStatus" style="width:100%; padding:10px; border-radius:8px; background:#0d1117; color:#fff; border:1px solid #2a3142; margin-bottom:14px;">
-    <option value="ACTIVE">Ativa (ACTIVE)</option>
-    <option value="PAUSED">Pausada (PAUSED)</option>
-  </select>
+      <label for="adsLinkWhatsapp" style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">4. WhatsApp de Vendas da Campanha (com 55 + DDD):</label>
+      <input id="adsLinkWhatsapp" type="tel" placeholder="Ex: 5551999999999" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:10px" />
 
-  <button type="button" id="btnVincularCampanhaMeta" onclick="vincularCampanhaMeta()" style="width:100%; padding:12px; border:none; border-radius:10px; background:#f5c542; color:#111; font-weight:700; font-size:15px; cursor:pointer;">
-    Vincular Campanha Agora
-  </button>
+      <label for="adsLinkStatus" style="font-size:12px;color:#9ca3af;display:block;margin-bottom:4px">5. Status Inicial:</label>
+      <select id="adsLinkStatus" style="width:100%;padding:10px;border-radius:8px;background:#0b0f14;color:#fff;border:1px solid rgba(255,255,255,.15);margin-bottom:12px">
+        <option value="ACTIVE">Ativa (ACTIVE)</option>
+        <option value="PAUSED">Pausada (PAUSED)</option>
+      </select>
 
-  <p id="adsLinkFeedback" style="margin:10px 0 0 0; font-size:13px; color:#94a3b8; word-break:break-word;"></p>
-</div>
+      <button type="button" id="btnVincularCampanhaMeta" onclick="vincularCampanhaMeta()" style="width:100%;padding:12px;border:none;border-radius:10px;background:#eab308;color:#000;font-weight:700;font-size:14px;cursor:pointer">
+        Vincular Campanha Agora
+      </button>
 
-<script>
-  function popularSelectsRevendas(revendas) {
-    const lista = Array.isArray(revendas) ? revendas : [];
-    const selectAds = document.getElementById('adsLinkResellerId');
-    const selectOrigem = document.querySelector('select[name="fromResellerId"], #fromResellerId, #origemReseller');
-    const selectDestino = document.querySelector('select[name="toResellerId"], #toResellerId, #destinoReseller');
+      <p id="adsLinkFeedback" style="margin:10px 0 0 0;font-size:13px;color:#9ca3af;word-break:break-word"></p>
+    </div>
 
-    [selectAds, selectOrigem, selectDestino].forEach((sel) => {
-      if (!sel) return;
-      const placeholder = sel.querySelector('option[value=""]')?.textContent || 'Selecione a revenda...';
-      sel.innerHTML = `<option value="">${placeholder}</option>`;
-      lista.forEach((r) => {
-        const opt = document.createElement('option');
-        opt.value = r.id;
-        opt.textContent = `${r.name || r.email || 'Revenda'} (${r.id})`;
-        sel.appendChild(opt);
-      });
-    });
-  }
-
-  async function vincularCampanhaMeta() {
-    const feedback = document.getElementById('adsLinkFeedback');
-    const btn = document.getElementById('btnVincularCampanhaMeta');
-    const reseller_id = document.getElementById('adsLinkResellerId')?.value || '';
-    const meta_adset_id = (document.getElementById('adsLinkAdsetId')?.value || '').trim();
-    const meta_campaign_id = (document.getElementById('adsLinkCampaignId')?.value || '').trim();
-    const ads_whatsapp = (document.getElementById('adsLinkWhatsapp')?.value || '').trim();
-    const status = document.getElementById('adsLinkStatus')?.value || 'ACTIVE';
-
-    if (!reseller_id || !meta_adset_id) {
-      feedback.style.color = '#f87171';
-      feedback.textContent = 'Selecione o revendedor e informe o ID do conjunto de anúncios (meta_adset_id).';
-      return;
-    }
-
-    btn.disabled = true;
-    feedback.style.color = '#f5c542';
-    feedback.textContent = 'Salvando vínculo...';
-
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const tokenQuery = urlParams.get('token') || urlParams.get('key') || urlParams.get('secret') || '';
-      const headers = { 'Content-Type': 'application/json' };
-      if (tokenQuery) headers['x-admin-token'] = tokenQuery;
-
-      const endpoint = tokenQuery
-        ? `/api/admin/ads/link-campaign?token=${encodeURIComponent(tokenQuery)}`
-        : '/api/admin/ads/link-campaign';
-
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          reseller_id,
-          meta_campaign_id,
-          meta_adset_id,
-          ads_whatsapp,
-          status
-        })
-      });
-
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || 'Falha ao vincular campanha.');
-      }
-
-      const linkPonte = `${window.location.origin}/ir/${reseller_id}`;
-      feedback.style.color = '#4ade80';
-      feedback.textContent = `Campanha vinculada com sucesso! Link ponte: ${linkPonte}`;
-    } catch (err) {
-      feedback.style.color = '#f87171';
-      feedback.textContent = 'Erro: ' + err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  // Se a página já tiver uma variável global de revendas (ex.: window.resellers), popula automaticamente
-  document.addEventListener('DOMContentLoaded', () => {
-    if (Array.isArray(window.resellers) && window.resellers.length) {
-      popularSelectsRevendas(window.resellers);
-    }
-  });
-</script>
     <script>
       async function transferReseller() {
         const from_id = document.getElementById('fromReseller').value;
@@ -9274,6 +9201,54 @@ const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || 
         alert(d.message || d.error || 'Concluído');
         if (d.success) location.reload();
       }
+
+      async function vincularCampanhaMeta() {
+        const feedback = document.getElementById('adsLinkFeedback');
+        const btn = document.getElementById('btnVincularCampanhaMeta');
+        const reseller_id = document.getElementById('adsLinkResellerId')?.value || '';
+        const meta_adset_id = (document.getElementById('adsLinkAdsetId')?.value || '').trim();
+        const meta_campaign_id = (document.getElementById('adsLinkCampaignId')?.value || '').trim();
+        const ads_whatsapp = (document.getElementById('adsLinkWhatsapp')?.value || '').trim();
+        const status = document.getElementById('adsLinkStatus')?.value || 'ACTIVE';
+
+        if (!reseller_id || !meta_adset_id) {
+          feedback.style.color = '#f87171';
+          feedback.textContent = 'Selecione o revendedor e informe o ID do conjunto de anúncios.';
+          return;
+        }
+
+        btn.disabled = true;
+        feedback.style.color = '#eab308';
+        feedback.textContent = 'Salvando vínculo...';
+
+        try {
+          const resp = await fetch('/api/admin/ads/link-campaign?key=${encodeURIComponent(providedKey)}', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              reseller_id,
+              meta_campaign_id,
+              meta_adset_id,
+              ads_whatsapp,
+              status
+            })
+          });
+
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || 'Falha ao vincular campanha.');
+          }
+
+          const linkPonte = window.location.origin + '/ir/' + reseller_id;
+          feedback.style.color = '#4ade80';
+          feedback.textContent = 'Campanha vinculada com sucesso! Link ponte: ' + linkPonte;
+        } catch (err) {
+          feedback.style.color = '#f87171';
+          feedback.textContent = 'Erro: ' + err.message;
+        } finally {
+          btn.disabled = false;
+        }
+      }
     </script>
     ${listHtml || '<p style="color:#9ca3af">Nenhuma revenda cadastrada.</p>'}
   </div>
@@ -9284,6 +9259,7 @@ const optionsHtml = rows.map((r) => `<option value="${r.id}">${String(r.name || 
     res.status(500).send('Erro ao carregar painel.');
   }
 });
+
 
 // ==========================================
 // 13.7 DRE COMPLETO DA REVENDA
@@ -10191,7 +10167,9 @@ async function initManagedAdsTable() {
       CREATE TABLE IF NOT EXISTS reseller_ads_campaigns (
         reseller_id UUID PRIMARY KEY,
         ads_whatsapp TEXT,
+        meta_campaign_id TEXT,
         adset_id TEXT,
+        meta_adset_id TEXT,
         ad_id TEXT,
         daily_budget NUMERIC(10,2) DEFAULT 30,
         status TEXT DEFAULT 'PAUSED',
@@ -10201,11 +10179,17 @@ async function initManagedAdsTable() {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
+    await pool.query(`
+      ALTER TABLE reseller_ads_campaigns
+      ADD COLUMN IF NOT EXISTS meta_campaign_id TEXT,
+      ADD COLUMN IF NOT EXISTS meta_adset_id TEXT;
+    `);
     console.log('✅ Tabela reseller_ads_campaigns verificada com sucesso.');
   } catch (err) {
     console.error('❌ [INIT MANAGED ADS]:', err.message);
   }
 }
+
 initManagedAdsTable();
 
 function getTodayBrKey() {
