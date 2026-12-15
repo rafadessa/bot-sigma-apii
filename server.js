@@ -8834,22 +8834,22 @@ app.post('/admin-secreto/transferir', async (req, res) => {
 
     let transferredAmount = 0;
 
-        if (moveBalance) {
+    if (moveBalance) {
       transferredAmount = Number(orig.wallet_balance || 0);
       if (transferredAmount > 0) {
         await client.query('UPDATE resellers SET wallet_balance = 0 WHERE id = $1', [fromId]);
         await client.query(
-          'UPDATE resellers SET wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2',
+          'UPDATE resellers SET wallet_balance = COALESCE(wallet_balance, 0) + $1::numeric WHERE id = $2',
           [transferredAmount, toId]
         );
         await client.query(
           `INSERT INTO wallet_transactions (reseller_id, type, category, amount, description)
-           VALUES ($1, 'debit', 'admin_transfer', $2, $3)`,
+           VALUES ($1, 'debit', 'admin_transfer', $2::numeric, $3)`,
           [fromId, transferredAmount, `Transferência de saldo para ${dest.name || dest.email}`]
         );
         await client.query(
           `INSERT INTO wallet_transactions (reseller_id, type, category, amount, description)
-           VALUES ($1, 'recharge', 'admin_transfer', $2, $3)`,
+           VALUES ($1, 'recharge', 'admin_transfer', $2::numeric, $3)`,
           [toId, transferredAmount, `Saldo transferido de ${orig.name || orig.email}`]
         );
       }
@@ -8859,13 +8859,11 @@ app.post('/admin-secreto/transferir', async (req, res) => {
       await client.query('UPDATE leads SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
       await client.query('UPDATE processed_payments SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
       await client.query('UPDATE reseller_expenses SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
-      await client.query('UPDATE wallet_transactions SET reseller_id = $1 WHERE reseller_id = $2 AND category <> \'admin_transfer\'', [toId, fromId]);
-
       await client.query(
-                `UPDATE gestor_clients
-         SET screens = 1
-         WHERE reseller_id = $1 AND (screens IS NULL OR screens < 1)`,
-        [fromId],
+        `UPDATE wallet_transactions SET reseller_id = $1 WHERE reseller_id = $2 AND category <> 'admin_transfer'`,
+        [toId, fromId]
+      );
+      await client.query(
         `DELETE FROM gestor_clients
          WHERE reseller_id = $1
            AND LOWER(natv_username) IN (
@@ -8877,6 +8875,7 @@ app.post('/admin-secreto/transferir', async (req, res) => {
     }
 
     if (moveConfig) {
+      const unitCost = Number(orig.credit_unit_cost || 0);
       await client.query(
         `UPDATE resellers
          SET mp_access_token = COALESCE(NULLIF($1, ''), mp_access_token),
@@ -8892,7 +8891,7 @@ app.post('/admin-secreto/transferir', async (req, res) => {
              gestor_settings = COALESCE($11, gestor_settings),
              meta_ads_config = COALESCE($12, meta_ads_config),
              hd_player_host = COALESCE(NULLIF($13, ''), hd_player_host),
-             credit_unit_cost = CASE WHEN COALESCE($14, 0) > 0 THEN $14 ELSE credit_unit_cost END
+             credit_unit_cost = CASE WHEN $14::numeric > 0 THEN $14::numeric ELSE credit_unit_cost END
          WHERE id = $15`,
         [
           orig.mp_access_token,
@@ -8908,7 +8907,7 @@ app.post('/admin-secreto/transferir', async (req, res) => {
           orig.gestor_settings ? JSON.stringify(orig.gestor_settings) : null,
           orig.meta_ads_config ? JSON.stringify(orig.meta_ads_config) : null,
           orig.hd_player_host,
-          orig.credit_unit_cost,
+          unitCost,
           toId,
         ]
       );
