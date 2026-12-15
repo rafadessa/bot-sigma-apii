@@ -8831,7 +8831,7 @@ app.get('/admin-secreto', async (req, res) => {
         COALESCE(r.wallet_balance, 0) AS wallet_balance,
         COALESCE(r.natv_credits, 0) AS natv_credits,
         COALESCE(r.bot_active, true) AS bot_active,
-        r.natv_api_key,
+                r.natv_api_key, r.gestor_provider, r.gestor_token,
         r.trial_expires_at,
         r.trial_used,
         COALESCE(s.sales, 0) AS sales_30d,
@@ -8874,7 +8874,7 @@ app.get('/admin-secreto', async (req, res) => {
               <span>Créditos NATV: <b>${Number(r.natv_credits || 0)}</b></span>
               <span>Vendas 30d: <b>${r.sales_30d}</b></span>
               <span>Testes 30d: <b>${r.tests_30d}</b></span>
-              <span>WhatsApp: <b>${r.wa_instances > 0 ? '✅' : '❌'}</b></span>
+                         <span>WhatsApp: <b>${r.wa_instances > 0 ? '✅' : '❌'}</b></span><span>API (${r.gestor_provider || 'natv'}): <b>${r.gestor_token || r.natv_api_key || '-'}</b></span>
             </div>
           </div>`;
       })
