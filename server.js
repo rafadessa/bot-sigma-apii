@@ -8834,7 +8834,7 @@ app.post('/admin-secreto/transferir', async (req, res) => {
 
     let transferredAmount = 0;
 
-    if (moveBalance) {
+        if (moveBalance) {
       transferredAmount = Number(orig.wallet_balance || 0);
       if (transferredAmount > 0) {
         await client.query('UPDATE resellers SET wallet_balance = 0 WHERE id = $1', [fromId]);
@@ -8862,6 +8862,10 @@ app.post('/admin-secreto/transferir', async (req, res) => {
       await client.query('UPDATE wallet_transactions SET reseller_id = $1 WHERE reseller_id = $2 AND category <> \'admin_transfer\'', [toId, fromId]);
 
       await client.query(
+                `UPDATE gestor_clients
+         SET screens = 1
+         WHERE reseller_id = $1 AND (screens IS NULL OR screens < 1)`,
+        [fromId],
         `DELETE FROM gestor_clients
          WHERE reseller_id = $1
            AND LOWER(natv_username) IN (
