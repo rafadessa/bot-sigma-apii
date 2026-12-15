@@ -8795,6 +8795,130 @@ app.get('/api/ranking', auth, async (req, res) => {
   }
 });
 
+// Rota secreta para transferir saldo e dados de uma revenda para outra
+app.post('/admin-secreto/transferir', async (req, res) => {
+  const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
+  const providedKey = String(req.query.key || req.body?.key || '').trim();
+  if (providedKey !== secretKey) {
+    return res.status(403).json({ error: 'Acesso negado' });
+  }
+
+  const fromId = String(req.body?.from_id || '').trim();
+  const toId = String(req.body?.to_id || '').trim();
+  const moveBalance = req.body?.move_balance !== false;
+  const moveData = req.body?.move_data !== false;
+  const moveConfig = Boolean(req.body?.move_config);
+
+  if (!fromId || !toId || fromId === toId) {
+    return res.status(400).json({ error: 'Selecione duas revendas diferentes.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const origRes = await client.query('SELECT * FROM resellers WHERE id = $1 FOR UPDATE', [fromId]);
+    const destRes = await client.query('SELECT * FROM resellers WHERE id = $1 FOR UPDATE', [toId]);
+    const orig = origRes.rows[0];
+    const dest = destRes.rows[0];
+
+    if (!orig || !dest) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Revenda de origem ou destino não encontrada.' });
+    }
+
+    let transferredAmount = 0;
+
+    if (moveBalance) {
+      transferredAmount = Number(orig.wallet_balance || 0);
+      if (transferredAmount > 0) {
+        await client.query('UPDATE resellers SET wallet_balance = 0 WHERE id = $1', [fromId]);
+        await client.query(
+          'UPDATE resellers SET wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2',
+          [transferredAmount, toId]
+        );
+        await client.query(
+          `INSERT INTO wallet_transactions (reseller_id, type, category, amount, description)
+           VALUES ($1, 'debit', 'admin_transfer', $2, $3)`,
+          [fromId, transferredAmount, `Transferência de saldo para ${dest.name || dest.email}`]
+        );
+        await client.query(
+          `INSERT INTO wallet_transactions (reseller_id, type, category, amount, description)
+           VALUES ($1, 'recharge', 'admin_transfer', $2, $3)`,
+          [toId, transferredAmount, `Saldo transferido de ${orig.name || orig.email}`]
+        );
+      }
+    }
+
+    if (moveData) {
+      await client.query('UPDATE leads SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
+      await client.query('UPDATE processed_payments SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
+      await client.query('UPDATE reseller_expenses SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
+      await client.query('UPDATE wallet_transactions SET reseller_id = $1 WHERE reseller_id = $2 AND category <> \'admin_transfer\'', [toId, fromId]);
+
+      await client.query(
+        `DELETE FROM gestor_clients
+         WHERE reseller_id = $1
+           AND LOWER(natv_username) IN (
+             SELECT LOWER(natv_username) FROM gestor_clients WHERE reseller_id = $2
+           )`,
+        [fromId, toId]
+      );
+      await client.query('UPDATE gestor_clients SET reseller_id = $1 WHERE reseller_id = $2', [toId, fromId]);
+    }
+
+    if (moveConfig) {
+      await client.query(
+        `UPDATE resellers
+         SET mp_access_token = COALESCE(NULLIF($1, ''), mp_access_token),
+             support_whatsapp = COALESCE(NULLIF($2, ''), support_whatsapp),
+             watch_hub_code = COALESCE(NULLIF($3, ''), watch_hub_code),
+             maxplayer_token = COALESCE(NULLIF($4, ''), maxplayer_token),
+             bot_name = COALESCE(NULLIF($5, ''), bot_name),
+             custom_prices = COALESCE($6, custom_prices),
+             promo_prices = COALESCE($7, promo_prices),
+             promo_active = COALESCE($8, promo_active),
+             custom_apps = COALESCE($9, custom_apps),
+             followup_settings = COALESCE($10, followup_settings),
+             gestor_settings = COALESCE($11, gestor_settings),
+             meta_ads_config = COALESCE($12, meta_ads_config),
+             hd_player_host = COALESCE(NULLIF($13, ''), hd_player_host),
+             credit_unit_cost = CASE WHEN COALESCE($14, 0) > 0 THEN $14 ELSE credit_unit_cost END
+         WHERE id = $15`,
+        [
+          orig.mp_access_token,
+          orig.support_whatsapp,
+          orig.watch_hub_code,
+          orig.maxplayer_token,
+          orig.bot_name,
+          orig.custom_prices ? JSON.stringify(orig.custom_prices) : null,
+          orig.promo_prices ? JSON.stringify(orig.promo_prices) : null,
+          orig.promo_active,
+          orig.custom_apps ? JSON.stringify(orig.custom_apps) : null,
+          orig.followup_settings ? JSON.stringify(orig.followup_settings) : null,
+          orig.gestor_settings ? JSON.stringify(orig.gestor_settings) : null,
+          orig.meta_ads_config ? JSON.stringify(orig.meta_ads_config) : null,
+          orig.hd_player_host,
+          orig.credit_unit_cost,
+          toId,
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({
+      success: true,
+      message: `Transferência concluída! Saldo transferido: R$ ${formatBRL(transferredAmount)}.`,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('❌ [POST /admin-secreto/transferir]:', err.message);
+    res.status(500).json({ error: `Erro ao transferir: ${err.message}` });
+  } finally {
+    client.release();
+  }
+});
+
 app.get('/admin-secreto', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(req.query.key || '').trim();
