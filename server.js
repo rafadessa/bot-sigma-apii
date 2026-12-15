@@ -8512,25 +8512,36 @@ app.get('/api/pix/:id/status', async (req, res) => {
 });
 
 app.get('/pix/:id', (req, res) => {
+
   const entry = pixPagesStore.get(String(req.params.id || ''));
+
   if (!entry) {
+
     return res
+
       .status(404)
+
       .send('<html><body style="font-family:sans-serif;background:#0b0f14;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2>Link Pix expirado</h2><p>Peça um novo link no WhatsApp.</p></div></body></html>');
+
   }
 
+
+
   const safeDesc = String(entry.description).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   const safeCode = String(entry.qrCode).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   const qrImg = entry.qrCodeBase64
+
     ? `<img src="data:image/png;base64,${entry.qrCodeBase64}" alt="QR Code Pix" style="width:220px;height:220px;border-radius:12px;background:#fff;padding:10px;margin:14px auto;display:block" />`
+
     : '';
-    const optionsHtml = rows
-      .map((r) => {
-        const label = `${String(r.name || 'Sem nome').replace(/</g, '&lt;')} — R$ ${formatBRL(r.wallet_balance)} (${String(r.email || '').replace(/</g, '&lt;')})`;
-        return `<option value="${r.id}">${label}</option>`;
-      })
-      .join('');
+
+
+
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+
+
   res.send(`<!doctype html>
 <html lang="pt-BR">
 <head>
@@ -10129,7 +10140,7 @@ app.get('/ir/:resellerId', async (req, res) => {
 // ==========================================
 // 2. ROTAS DO PAINEL (STATUS, CONFIG, LIGAR E PAUSAR)
 // ==========================================
-app.get('/api/ads/managed/status', auth, async (req, res) => {
+app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) => {
   try {
     const [resellerRes, campRes] = await Promise.all([
       pool.query('SELECT id, name, wallet_balance, support_whatsapp FROM resellers WHERE id = $1', [req.user.id]),
@@ -10323,7 +10334,7 @@ async function runManagedAdsBilling() {
   try {
     const todayKey = getTodayBrKey();
     const { rows } = await pool.query(`
-      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.bot_name, r.natv_api_key
+      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.bot_name, r.natv_api_key, r.gestor_token
       FROM reseller_ads_campaigns c
       JOIN resellers r ON r.id = c.reseller_id
       WHERE c.status = 'ACTIVE'
