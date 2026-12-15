@@ -3102,7 +3102,18 @@ ${isLife ? '- Código Downloader do BLACK PRO: 1030537\n- Webplayers: ' + webpla
   Campo 2: [usuario]
   Campo 3: [senha]`}
 
-PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
+${isLife ? `PASSO A PASSO DO SINTONIA VIA MEDIA STATION X (SAMSUNG E LG):
+- Na *Samsung* e na *LG*, indique o aplicativo *MEDIA STATION X* (que tem direto na loja de aplicativos da TV) para acessar o *Sintonia*.
+- Assim que o cliente informar que a TV é *Samsung* ou *LG*:
+  1. Peça para ele abrir a loja de aplicativos da TV, baixar e abrir o *Media Station X*.
+  2. Chame \`enviar_logo_app\` passando \`app_name: "SINTONIA"\` e o \`tv_brand\` do cliente (isso dispara automaticamente o vídeo tutorial \`sintonia.mp4\`).
+  3. Oriente o cliente a seguir o vídeo tutorial dentro do *Media Station X* e colocar o link/endereço do *Sintonia* mostrado no vídeo (ou pedir foto da tela quando abrir o Sintonia).
+  4. Assim que o cliente abrir o *Sintonia* e informar um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "SINTONIA"\`.
+  5. Entregue os dados do *Sintonia* EXATAMENTE neste formato (SEM asteriscos nos valores):
+     Seu teste está pronto! Basta abrir o *Sintonia* e entrar com estes dados:
+
+     Usuário: [usuario]
+     Senha: [senha]` : `PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
 - Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
 - Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou* o Zuxo Player:
   1. Explique que dá para acessar o Zuxo facilmente pelo aplicativo *MEDIA STATION X* (que tem na loja da TV).
@@ -3115,7 +3126,7 @@ PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
 
      Campo 1: slim
      Campo 2: [usuario]
-     Campo 3: [senha]
+     Campo 3: [senha]`}
 
 REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
 - Para *Celular Android*, TV Android, Google TV, TV Box ou Fire Stick, NUNCA envie o link do Webplayer (que é exclusivo para iPhone/iOS, PC e Xbox).
