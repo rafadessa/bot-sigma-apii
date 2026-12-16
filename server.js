@@ -9174,7 +9174,9 @@ app.get('/admin-secreto', async (req, res) => {
             <div class="row-top">
               <div>
                 <div class="name">${safeName} ${badge}</div>
-                <div class="email">${safeEmail}</div>
+                <div class="email">${safeEmail}</<div style="display:flex;gap:8px;margin-top:10px">
+  <button onclick="setPanel('${r.id}','LIFE')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#7c3aed;color:#fff;font-weight:700;cursor:pointer">Travar LIFE</button>
+  <button onclick="setPanel('${r.id}','SLIM')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:700;cursor:pointer">Travar SLIM</button>
               </div>
               <div class="wallet">R$ ${formatBRL(r.wallet_balance)}</div>
             </div>
@@ -9287,7 +9289,18 @@ app.get('/admin-secreto', async (req, res) => {
     </div>
 
     <script>
-      async function transferReseller() {
+     async function setPanel(reseller_id, panel) {
+  const r = await fetch('/admin-secreto/set-panel?key=${encodeURIComponent(providedKey)}', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reseller_id, panel })
+  });
+  const d = await r.json();
+  alert(d.message || d.error);
+  if (d.ok) location.reload();
+}
+      
+       async function transferReseller() {
         const from_id = document.getElementById('fromReseller').value;
         const to_id = document.getElementById('toReseller').value;
         if (!from_id || !to_id || from_id === to_id) return alert('Selecione duas revendas diferentes.');
