@@ -10732,17 +10732,22 @@ async function syncSingleResellerAdsBilling(resellerId) {
   let currentWallet = Number(row.wallet_balance || 0);
   let debitedNow = 0;
 
+  // Revenda com chave VIP é ilimitada: o gasto é apenas registrado para exibição,
+  // sem débito na carteira e sem pausa automática por saldo.
+  const isVip = isVipReseller(row);
+
   if (deltaSpend >= 0.01) {
     const chargeAmount = Number((deltaSpend * META_ADS_FEE_MULTIPLIER).toFixed(2));
-    // Debita da carteira mesmo se a revenda for VIP no bot, pois Ads é saldo real de tráfego
-    await debitWallet(
-      row.reseller_id,
-      chargeAmount,
-      'ads',
-      `Consumo Ads (Meta R$ ${formatBRL(deltaSpend)} + ${Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100)}%)`
-    );
-    currentWallet = Math.max(0, Number((currentWallet - chargeAmount).toFixed(2)));
-    debitedNow = chargeAmount;
+    if (!isVip) {
+      await debitWallet(
+        row.reseller_id,
+        chargeAmount,
+        'ads',
+        `Consumo Ads (Meta R$ ${formatBRL(deltaSpend)} + ${Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100)}%)`
+      );
+      currentWallet = Math.max(0, Number((currentWallet - chargeAmount).toFixed(2)));
+      debitedNow = chargeAmount;
+    }
 
     await pool.query(
       `UPDATE reseller_ads_campaigns
@@ -10753,11 +10758,13 @@ async function syncSingleResellerAdsBilling(resellerId) {
            last_sync_error = NULL,
            updated_at = NOW()
        WHERE reseller_id = $4`,
-      [todayKey, currentSpend, chargeAmount, row.reseller_id]
+      [todayKey, currentSpend, isVip ? 0 : chargeAmount, row.reseller_id]
     );
 
     console.log(
-      `💸 [ADS BILLING] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta Hoje: R$ ${formatBRL(currentSpend)} | Debitado: R$ ${formatBRL(chargeAmount)} | Saldo: R$ ${formatBRL(currentWallet)}`
+      isVip
+        ? `🟢 [ADS VIP] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta Hoje: R$ ${formatBRL(currentSpend)} | Sem débito (chave ilimitada)`
+        : `💸 [ADS BILLING] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta Hoje: R$ ${formatBRL(currentSpend)} | Debitado: R$ ${formatBRL(chargeAmount)} | Saldo: R$ ${formatBRL(currentWallet)}`
     );
   } else {
     await pool.query(
@@ -10771,8 +10778,8 @@ async function syncSingleResellerAdsBilling(resellerId) {
     );
   }
 
-  // Pausa automática se o saldo atingir a reserva mínima
-  if (row.status === 'ACTIVE' && currentWallet <= META_ADS_MIN_RESERVE) {
+  // Pausa automática se o saldo atingir a reserva mínima (VIP ilimitado nunca é pausado)
+  if (!isVip && row.status === 'ACTIVE' && currentWallet <= META_ADS_MIN_RESERVE) {
     await metaGraphRequest(targetObjectId, 'POST', { status: 'PAUSED' });
     await pool.query(
       `UPDATE reseller_ads_campaigns SET status = 'PAUSED_NO_BALANCE', updated_at = NOW() WHERE reseller_id = $1`,
@@ -10799,6 +10806,7 @@ async function syncSingleResellerAdsBilling(resellerId) {
     today_spend: currentSpend,
     debited_now: debitedNow,
     wallet_balance: currentWallet,
+    is_vip: isVip,
   };
 }
 
@@ -10881,18 +10889,22 @@ app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) 
     }
 
     const [resellerRes, campRes] = await Promise.all([
-      pool.query('SELECT id, name, wallet_balance, support_whatsapp FROM resellers WHERE id = $1', [req.user.id]),
+      pool.query('SELECT id, name, wallet_balance, support_whatsapp, natv_api_key, gestor_token FROM resellers WHERE id = $1', [req.user.id]),
       pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
     ]);
     const reseller = resellerRes.rows[0] || {};
     const camp = campRes.rows[0] || {};
+    const isVip = isVipReseller(reseller);
 
     res.json({
       configured_on_server: Boolean(META_SYSTEM_USER_TOKEN),
       fee_percent: Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100),
       min_reserve: META_ADS_MIN_RESERVE,
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
-      wallet_balance: Number(reseller.wallet_balance || 0),
+      is_vip: isVip,
+      unlimited: isVip,
+      // VIP ilimitado: o painel nunca deve exibir "saldo insuficiente" para esta revenda
+      wallet_balance: isVip ? Math.max(Number(reseller.wallet_balance || 0), 500) : Number(reseller.wallet_balance || 0),
       ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
       daily_budget: Number(camp.daily_budget || 30),
       status: camp.status || 'PAUSED',
@@ -10929,36 +10941,6 @@ app.post('/api/ads/managed/sync', auth, async (req, res) => {
   }
 });
 
-app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) => {
-  try {
-    const [resellerRes, campRes] = await Promise.all([
-      pool.query('SELECT id, name, wallet_balance, support_whatsapp, natv_api_key, gestor_token FROM resellers WHERE id = $1', [req.user.id]),
-      pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
-    ]);
-    const reseller = resellerRes.rows[0] || {};
-    const camp = campRes.rows[0] || {};
-
-    res.json({
-      configured_on_server: Boolean(META_SYSTEM_USER_TOKEN && META_TEMPLATE_ADSET_ID),
-      fee_percent: Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100),
-      min_reserve: META_ADS_MIN_RESERVE,
-      bridge_url: `${BASE_URL}/ir/${req.user.id}`,
-      wallet_balance: isVipReseller(reseller)
-        ? Math.max(Number(reseller.wallet_balance || 0), 500)
-        : Number(reseller.wallet_balance || 0),
-      ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
-      daily_budget: Number(camp.daily_budget || 30),
-      status: camp.status || 'PAUSED',
-      adset_id: camp.adset_id || null,
-      last_billed_spend: Number(camp.last_billed_spend || 0),
-      total_billed: Number(camp.total_billed || 0),
-    });
-  } catch (err) {
-    console.error('❌ [GET /api/ads/managed/status]:', err.message);
-    res.status(500).json({ error: 'Erro ao carregar status do Ads gerenciado.' });
-  }
-});
-
 app.post('/api/ads/managed/start', auth, async (req, res) => {
   try {
     if (!META_SYSTEM_USER_TOKEN) {
@@ -10971,6 +10953,7 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
     ]);
     const reseller = resellerRes.rows[0];
     const camp = campRes.rows[0] || {};
+    const isVip = isVipReseller(reseller);
 
     const cleanWhats = String(req.body?.ads_whatsapp || camp.ads_whatsapp || '').replace(/\D/g, '');
     const budget = Number(String(req.body?.daily_budget || camp.daily_budget || 30).replace(',', '.'));
@@ -10982,8 +10965,9 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       return res.status(400).json({ error: 'O orçamento diário mínimo é R$ 10,00.' });
     }
 
+    // Chave VIP é ilimitada: não exige saldo mínimo para ativar a campanha
     const minNeeded = budget + META_ADS_MIN_RESERVE;
-    if (Number(reseller.wallet_balance || 0) < minNeeded) {
+    if (!isVip && Number(reseller.wallet_balance || 0) < minNeeded) {
       return res.status(400).json({
         error: `Saldo insuficiente. Para rodar R$ ${formatBRL(budget)}/dia, tenha pelo menos R$ ${formatBRL(minNeeded)} na carteira (inclui R$ ${formatBRL(META_ADS_MIN_RESERVE)} de reserva para o bot responder os leads).`,
       });
@@ -11055,7 +11039,11 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       adset_id: adsetId,
       daily_budget: budget,
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
-      message: `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
+      is_vip: isVip,
+      unlimited: isVip,
+      message: isVip
+        ? `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (chave VIP ilimitada, sem cobrança).`
+        : `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
     });
   } catch (err) {
     console.error('❌ [POST /api/ads/managed/start]:', err.message);
