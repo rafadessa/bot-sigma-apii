@@ -10941,6 +10941,124 @@ app.post('/api/ads/managed/sync', auth, async (req, res) => {
   }
 });
 
+// ==========================================
+// DUPLICAÇÃO DO CONJUNTO MODELO (META)
+// ==========================================
+// O Meta descontinuou o campo agregado "standard_enhancements" no criativo
+// (erro 100 / subcode 3858504: "Creative should not include standard enhancements").
+// Quando a duplicação profunda falha por esse motivo, tentamos estratégias
+// alternativas, em ordem, até obter um conjunto utilizável.
+const META_CREATIVE_FEATURES_OFF = {
+  advantage_plus_creative: { enroll_status: 'OPT_OUT' },
+  biz_ai: { enroll_status: 'OPT_OUT' },
+  carousel_to_video: { enroll_status: 'OPT_OUT' },
+  cv_transformation: { enroll_status: 'OPT_OUT' },
+  enhance_cta: { enroll_status: 'OPT_OUT', customizations: { text_extraction: { enroll_status: 'OPT_OUT' } } },
+  image_animation: { enroll_status: 'OPT_OUT' },
+  image_brightness_and_contrast: { enroll_status: 'OPT_OUT' },
+  image_templates: { enroll_status: 'OPT_OUT' },
+  image_touchups: { enroll_status: 'OPT_OUT' },
+  inline_comment: { enroll_status: 'OPT_OUT' },
+  pac_relaxation: { enroll_status: 'OPT_OUT' },
+  product_extensions: { enroll_status: 'OPT_OUT', customizations: { pe_carousel: { enroll_status: 'OPT_OUT' } } },
+  replace_media_text: { enroll_status: 'OPT_OUT' },
+  reveal_details_over_time: { enroll_status: 'OPT_OUT' },
+  show_destination_blurbs: { enroll_status: 'OPT_OUT' },
+  site_extensions: { enroll_status: 'OPT_OUT' },
+  text_optimizations: { enroll_status: 'OPT_OUT' },
+  text_translation: { enroll_status: 'OPT_OUT' },
+};
+
+function isStandardEnhancementsError(metaRes) {
+  const subcode = metaRes?.data?.error?.error_subcode;
+  const text = `${metaRes?.error || ''} ${metaRes?.data?.error?.error_user_title || ''} ${metaRes?.data?.error?.message || ''}`;
+  return subcode === 3858504 || /standard enhancements|aprimoramentos padr[aã]o/i.test(text);
+}
+
+async function duplicateTemplateAdset(templateAdsetId, resellerName) {
+  const renamePrefix = `[${String(resellerName || 'Revenda').slice(0, 20)}] `;
+  const baseBody = {
+    deep_copy: true,
+    rename_options: { rename_prefix: renamePrefix },
+    status_option: 'PAUSED',
+  };
+
+  // 1) Duplicação profunda (comportamento original)
+  let copyRes = await metaGraphRequest(`${templateAdsetId}/copies`, 'POST', baseBody);
+  if (copyRes.ok && copyRes.data?.copied_adset_id) {
+    return { ok: true, adsetId: String(copyRes.data.copied_adset_id), strategy: 'deep_copy' };
+  }
+
+  const firstError = copyRes.error || 'verifique META_TEMPLATE_ADSET_ID';
+  if (!isStandardEnhancementsError(copyRes)) {
+    return { ok: false, error: firstError };
+  }
+  console.warn('⚠️ [ADS COPY] Duplicação profunda recusada pelo Meta (standard enhancements). Tentando recursos individuais.');
+
+  // 2) Duplicação profunda enviando os recursos de criativo um a um, sem standard_enhancements
+  const creativeParameters = JSON.stringify({
+    degrees_of_freedom_spec: { creative_features_spec: META_CREATIVE_FEATURES_OFF },
+  });
+  copyRes = await metaGraphRequest(
+    `${templateAdsetId}/copies?creative_parameters=${encodeURIComponent(creativeParameters)}`,
+    'POST',
+    baseBody
+  );
+  if (copyRes.ok && copyRes.data?.copied_adset_id) {
+    console.log('✅ [ADS COPY] Conjunto duplicado com recursos de criativo individuais.');
+    return { ok: true, adsetId: String(copyRes.data.copied_adset_id), strategy: 'deep_copy_creative_parameters' };
+  }
+  const secondError = copyRes.error || firstError;
+
+  // 3) Duplicação rasa (só o conjunto) + recriação dos anúncios reaproveitando os criativos já existentes
+  const shallowRes = await metaGraphRequest(`${templateAdsetId}/copies`, 'POST', { ...baseBody, deep_copy: false });
+  if (shallowRes.ok && shallowRes.data?.copied_adset_id) {
+    const newAdsetId = String(shallowRes.data.copied_adset_id);
+    const [adsRes, accountRes] = await Promise.all([
+      metaGraphRequest(`${templateAdsetId}/ads?fields=id,name,status,creative{id}&limit=50`, 'GET'),
+      metaGraphRequest(`${templateAdsetId}?fields=account_id`, 'GET'),
+    ]);
+    const accountId = accountRes.data?.account_id;
+    const templateAds = adsRes.data?.data || [];
+    const failedAds = [];
+    let created = 0;
+
+    if (adsRes.ok && accountId) {
+      for (const ad of templateAds) {
+        const creativeId = ad?.creative?.id;
+        if (!creativeId) {
+          failedAds.push(`${ad?.id}: sem criativo`);
+          continue;
+        }
+        const adRes = await metaGraphRequest(`act_${accountId}/ads`, 'POST', {
+          name: ad.name || `${renamePrefix}Anúncio`,
+          adset_id: newAdsetId,
+          creative: { creative_id: String(creativeId) },
+          // Criado como ACTIVE dentro de um conjunto PAUSED: só entrega depois que o conjunto for ativado
+          status: 'ACTIVE',
+        });
+        if (adRes.ok) created += 1;
+        else failedAds.push(`${ad.id}: ${adRes.error}`);
+      }
+    } else {
+      failedAds.push(`não foi possível listar os anúncios do modelo (${adsRes.error || accountRes.error || 'erro desconhecido'})`);
+    }
+
+    console.log(`♻️ [ADS COPY] Conjunto ${newAdsetId} criado sem os anúncios do modelo. Anúncios recriados: ${created}/${templateAds.length}.`);
+    if (failedAds.length) console.warn(`⚠️ [ADS COPY] Anúncios não recriados: ${failedAds.join(' | ')}`);
+
+    return {
+      ok: true,
+      adsetId: newAdsetId,
+      strategy: 'shallow_copy_reuse_creatives',
+      adsCreated: created,
+      adsFailed: failedAds,
+    };
+  }
+
+  return { ok: false, error: `${secondError} | duplicação rasa: ${shallowRes.error || 'falhou'}` };
+}
+
 app.post('/api/ads/managed/start', auth, async (req, res) => {
   try {
     if (!META_SYSTEM_USER_TOKEN) {
@@ -10977,23 +11095,19 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
     let adsetId = String(camp.meta_adset_id || camp.adset_id || '').trim();
     let adId = camp.ad_id || '';
 
+    let copyStrategy = null;
     if (!adsetId) {
       if (!META_TEMPLATE_ADSET_ID) {
         return res.status(400).json({ error: 'Nenhum conjunto vinculado e META_TEMPLATE_ADSET_ID não configurado.' });
       }
-      const copyRes = await metaGraphRequest(`${META_TEMPLATE_ADSET_ID}/copies`, 'POST', {
-        deep_copy: true,
-        rename_options: {
-          rename_prefix: `[${String(reseller.name || 'Revenda').slice(0, 20)}] `,
-        },
-        status_option: 'PAUSED',
-      });
-      if (!copyRes.ok || !copyRes.data?.copied_adset_id) {
+      const copyRes = await duplicateTemplateAdset(META_TEMPLATE_ADSET_ID, reseller.name);
+      if (!copyRes.ok) {
         return res.status(400).json({
-          error: `Meta recusou duplicar o conjunto modelo: ${copyRes.error || 'verifique META_TEMPLATE_ADSET_ID'}`,
+          error: `Meta recusou duplicar o conjunto modelo: ${copyRes.error}`,
         });
       }
-      adsetId = String(copyRes.data.copied_adset_id);
+      adsetId = copyRes.adsetId;
+      copyStrategy = copyRes.strategy;
     }
 
     // Tenta ativar e atualizar orçamento no conjunto; se orçamento for CBO (na campanha), ativa o conjunto e tenta orçamento na campanha
@@ -11005,7 +11119,10 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
     if (!updRes.ok) {
       const statusOnlyRes = await metaGraphRequest(adsetId, 'POST', { status: 'ACTIVE' });
       if (!statusOnlyRes.ok) {
-        return res.status(400).json({ error: `Erro ao ativar conjunto na Meta: ${updRes.error}` });
+        const hint = isStandardEnhancementsError(updRes) || isStandardEnhancementsError(statusOnlyRes)
+          ? ' O criativo do conjunto modelo usa "aprimoramentos padrão", que o Meta descontinuou. Crie um conjunto modelo novo, com criativo novo, e atualize META_TEMPLATE_ADSET_ID.'
+          : '';
+        return res.status(400).json({ error: `Erro ao ativar conjunto na Meta: ${updRes.error}${hint}` });
       }
       if (camp.meta_campaign_id) {
         await metaGraphRequest(String(camp.meta_campaign_id).trim(), 'POST', {
@@ -11041,9 +11158,13 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
       is_vip: isVip,
       unlimited: isVip,
-      message: isVip
+      copy_strategy: copyStrategy,
+      message: (isVip
         ? `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (chave VIP ilimitada, sem cobrança).`
-        : `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
+        : `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`)
+        + (copyStrategy === 'shallow_copy_reuse_creatives'
+          ? ' Atenção: os anúncios do conjunto não puderam ser copiados pelo Meta e foram recriados; confira no Gerenciador de Anúncios se estão Ativos.'
+          : ''),
     });
   } catch (err) {
     console.error('❌ [POST /api/ads/managed/start]:', err.message);
