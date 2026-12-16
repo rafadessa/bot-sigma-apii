@@ -250,11 +250,71 @@ function getResellerPaidPackageMap(reseller) {
 }
 
 function getResellerHdPlayerHost(reseller) {
-  const custom = String(reseller?.hd_player_host || process.env.XTREAM_HOST || '').trim();
+  const custom = String(reseller?.hd_player_host || '').trim();
   if (custom) {
     return /^https?:\/\//i.test(custom) ? custom : `http://${custom}`;
   }
-  return '';
+  return isLifeSigmaReseller(reseller) ? 'http://bsinxx.cc' : 'http://plus.lat';
+}
+
+const DEFAULT_APPS_SLIM = {
+  samsung: [
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Automático via configurar_clouddy' },
+    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na loja da TV' },
+  ],
+  roku: [
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
+    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na loja Roku' },
+  ],
+  lg: [
+    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Automático via configurar_clouddy' },
+    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na LG Content Store' },
+  ],
+  android: [
+    { name: 'SLIM SMART', logo: `${BASE_URL}/logos/slim-smart.png`, instructions: 'Via app Downloader usando o código 8659974 (PREFERÊNCIA)' },
+    { name: 'SLIM IBO', logo: `${BASE_URL}/logos/slim-ibo.png`, instructions: 'Via app Downloader usando o código 3718531' },
+    { name: 'SLIM XC LIGHT', logo: `${BASE_URL}/logos/slim-xc-light.png`, instructions: 'Via app Downloader usando o código 5897858' },
+  ],
+};
+
+const DEFAULT_APPS_LIFE = {
+  samsung: [
+    { name: 'MEDIA STATION X', logo: `${BASE_URL}/logos/media-station-x.png`, instructions: 'Acessar o Sintonia pelo Media Station X' },
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Automático via configurar_clouddy' },
+  ],
+  roku: [
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Automático via configurar_clouddy' },
+  ],
+  lg: [
+    { name: 'MEDIA STATION X', logo: `${BASE_URL}/logos/media-station-x.png`, instructions: 'Acessar o Sintonia pelo Media Station X' },
+    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Automático via configurar_clouddy' },
+  ],
+  android: [
+    { name: 'BLACK PRO', logo: `${BASE_URL}/logos/black-pro.png`, instructions: 'Via app Downloader usando o código 1030537' },
+  ],
+};
+
+function getResellerApps(reseller, filterMaxPlayer = false) {
+  const cfg = reseller?.custom_apps;
+  const defaults = isLifeSigmaReseller(reseller) ? DEFAULT_APPS_LIFE : DEFAULT_APPS_SLIM;
+  const pickList = (key, fallback = []) =>
+    cfg && typeof cfg === 'object' && Array.isArray(cfg[key]) && cfg[key].length
+      ? cfg[key]
+      : fallback;
+
+  return {
+    samsung: pickList('samsung', defaults.samsung),
+    roku: pickList('roku', defaults.roku),
+    lg: pickList('lg', defaults.lg),
+    android: pickList('android', defaults.android),
+    vidaa: pickList('vidaa', []),
+    old_tvs: pickList('old_tvs', []),
+    firestick: pickList('firestick', defaults.android),
+    ios: pickList('ios', []),
+    pc_xbox: pickList('pc_xbox', []),
+  };
 }
 
 const VIP_NATV_KEYS = (process.env.VIP_SIGMA_KEYS || process.env.VIP_NATV_KEYS || '')
@@ -3009,54 +3069,210 @@ function buildSalesPrompt(reseller) {
 - Se o cliente pedir desconto, diga educadamente que os valores já são tabelados e fechados (R$ ${precoMensalNormal} no mensal), e destaque o custo-benefício (menos de R$ 1 por dia com canais, filmes e séries).`;
 
   const formatLine = (list) =>
-    list
+    (Array.isArray(list) ? list : [])
       .map((app, i) => `${i + 1}º ${app.name}${app.instructions ? ` (${app.instructions})` : ''}`)
       .join(' | ');
 
   const isLife = isLifeSigmaReseller(reseller);
   const trialLabel = getTrialLabelForReseller(reseller);
-  const serverHost = getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
-  const webplayerMain = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
-  const webplayerAlt = isLife ? 'http://tiktokcdn.us' : '';
-  const dnsListText = isLife
-    ? '192.99.169.241 | 51.161.11.163 | 192.99.83.29'
-    : 'Opção 01 v3: 162.212.154.241 | Opção 02 v2: 49.13.95.95 | Opção 03 v2: 65.108.245.51 | Opção 04 v2: 5.161.202.43';
+  const serverHost =
+    getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
+
+  // ==========================================================
+  // BLOCO 100% ISOLADO POR PAINEL (ZERO MISTURA ENTRE LIFE E SLIM)
+  // ==========================================================
+  const panelBlock = isLife
+    ? `IDENTIDADE DO SERVIDOR ATUAL: PAINEL LIFE (TESTE DE ${trialLabel})
+- PROIBIÇÃO ABSOLUTA: NUNCA mencione, recomende ou use nada de outro painel (PROIBIDO citar Zuxo Player, Slim Smart, Slim Ibo, Slim XC Light, PlusTV, msx-view.com, slim.webplayer.top ou códigos 8659974 / 3718531 / 5897858).
+
+APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro):
+- Samsung: ${formatLine(apps.samsung)} | Última opção: Chamar atendente humano (\`chamar_humano\`)
+- LG: ${formatLine(apps.lg)}
+- Roku: ${formatLine(apps.roku)}
+- Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- TVs Antigas (TCL, Philco, Philips antiga): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
+- Celular Android / Tablet Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)} (SEMPRE pelo app Downloader — NUNCA mande link do Webplayer para Android!)
+- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : 'Webplayer direto no navegador: http://blackweb.cc (alternativo: http://tiktokcdn.us)'}
+- PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : 'Webplayer direto no navegador: http://blackweb.cc (alternativo: http://tiktokcdn.us)'}
+- REGRA PARA CELULAR: Se o cliente disser apenas "celular" sem informar o modelo, pergunte PRIMEIRO se é *Android* ou *iPhone (iOS)* antes de indicar o app ou link.
+
+DADOS TÉCNICOS EXCLUSIVOS DO PAINEL LIFE:
+- Host padrão do servidor: ${serverHost}
+- Código Downloader Android: 1030537 - BLACK PRO
+- Webplayer principal: http://blackweb.cc | Alternativo: http://tiktokcdn.us
+- DNS STB / Smart UP / TVs antigas: 192.99.169.241 (alternativas: 51.161.11.163 ou 192.99.83.29)
+
+PASSO A PASSO DO SINTONIA VIA MEDIA STATION X (SAMSUNG E LG):
+- Na *Samsung* e na *LG*, indique o aplicativo *MEDIA STATION X* (disponível na loja da TV) para acessar o *Sintonia*.
+- Assim que o cliente informar que a TV é *Samsung* ou *LG*:
+  1. Peça para abrir a loja de aplicativos da TV, baixar e abrir o *Media Station X*.
+  2. Chame \`enviar_logo_app\` passando \`app_name: "SINTONIA"\` e o \`tv_brand\` do cliente (isso dispara automaticamente o vídeo tutorial \`sintonia.mp4\`).
+  3. Oriente o cliente a seguir o vídeo tutorial dentro do *Media Station X* para abrir o *Sintonia* e mandar uma foto da tela quando abrir.
+  4. Assim que confirmar o *Sintonia* aberto e receber um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "SINTONIA"\`.
+  5. Entregue os dados EXATAMENTE neste formato (SEM asteriscos nos valores):
+     Seu teste está pronto! Basta abrir o *Sintonia* e entrar com estes dados:
+
+     Usuário: [usuario]
+     Senha: [senha]
+
+REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID TV / GOOGLE TV / TV BOX / FIRE STICK):
+- NUNCA envie link de Webplayer para Android.
+- Peça para o cliente abrir o app *Downloader* (baixar na Play Store se não tiver) e digitar o código:
+  • 1030537 - BLACK PRO
+- Assim que instalar o *BLACK PRO* e informar um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "BLACK PRO"\` e entregue EXATAMENTE assim:
+  Seu teste está pronto! Basta abrir o *BLACK PRO* e entrar com estes dados:
+
+  Usuário: [usuario]
+  Senha: [senha]
+
+SMART TVS ANTIGAS E OUTRAS MARCAS (PERGUNTE O SISTEMA ANTES DE INDICAR APP):
+- Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Hisense", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", pergunte PRIMEIRO qual é o sistema da TV (*Android/Google TV*, *Roku*, *VIDAA* ou *Smart antiga*).
+- Depois que responder:
+  • *Android / Google TV:* use o Downloader com código 1030537 (*BLACK PRO*).
+  • *Roku / VIDAA / TCL antiga / Philips antiga:* indique o *Clouddy* (roteiro automático via \`configurar_clouddy\`).
+  • *TVs antigas via DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE os DNS do Painel Life:
+    - Primário: 192.99.169.241
+    - Alternativas: 51.161.11.163 ou 192.99.83.29
+    - (Samsung menu preto Develop: vídeo meajuda.top/develop.mp4 | Clouddy Develop: 46.165.236.165 | Panasonic: meajuda.top/dns_pan.mp4 app WOWTV | Sony: meajuda.top/dns-sony.mp4 app SSIPTV | LG antiga: http://meajuda.top/dns-lg-ant.mp4 | LG nova: http://meajuda.top/dns-lg.mp4).
+
+FORMATOS DE ENTREGA DE CREDENCIAIS (PAINEL LIFE):
+- *SINTONIA* ou *BLACK PRO*:
+  Seu teste está pronto! Basta abrir o *[nome do app]* e entrar com estes dados:
+
+  Usuário: [usuario]
+  Senha: [senha]
+- *PC / Notebook / Xbox / iPhone / iPad (iOS)*:
+  Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:
+
+  Site: http://blackweb.cc
+  Usuário: [usuario]
+  Senha: [senha]
+- *CLOUDDY*: NÃO entregue usuário/senha do servidor — chame \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.`
+    : `IDENTIDADE DO SERVIDOR ATUAL: PAINEL SLIM / PLUSTV (TESTE DE ${trialLabel})
+- PROIBIÇÃO ABSOLUTA: NUNCA mencione, recomende ou use nada de outro painel (PROIBIDO citar Black Pro, Sintonia, código 1030537, http://blackweb.cc, http://tiktokcdn.us, http://bsinxx.cc ou DNS 192.99.169.241).
+
+APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro):
+- Samsung: ${formatLine(apps.samsung)} | Última opção: Chamar atendente humano (\`chamar_humano\`)
+- LG: ${formatLine(apps.lg)}
+- Roku: ${formatLine(apps.roku)}
+- Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- TVs Antigas (TCL, Philco, Philips antiga): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
+- Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
+- Celular Android / Tablet Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)} (SEMPRE pelo app Downloader — NUNCA mande link do Webplayer para Android!)
+- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : 'Webplayer direto no navegador: http://slim.webplayer.top'}
+- PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : 'Webplayer direto no navegador: http://slim.webplayer.top'}
+- REGRA PARA CELULAR: Se o cliente disser apenas "celular" sem informar o modelo, pergunte PRIMEIRO se é *Android* ou *iPhone (iOS)* antes de indicar o app ou link.
+
+DADOS TÉCNICOS EXCLUSIVOS DO PAINEL SLIM:
+- Host padrão do servidor: ${serverHost} (Portugal: http://slimpt.site)
+- Webplayer: http://slim.webplayer.top
+- Códigos do DOWNLOADER para dispositivos Android:
+  • 8659974 - Slim Smart (PREFERÊNCIA)
+  • 3718531 - Slim Ibo
+  • 5897858 - Slim XC Light
+- DNS STB / Smart UP / TVs antigas:
+  • Opção 01 v3: 162.212.154.241
+  • Opção 02 v2: 49.13.95.95
+  • Opção 03 v2: 65.108.245.51
+  • Opção 04 v2: 5.161.202.43
+
+PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (SAMSUNG, LG E ROKU):
+- Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
+- Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou*:
+  1. Explique que dá para acessar o Zuxo facilmente pelo aplicativo *MEDIA STATION X* (tem na loja da TV).
+  2. Chame \`enviar_logo_app\` passando \`app_name: "MEDIA STATION X"\` e o \`tv_brand\` do cliente (envia automaticamente o vídeo tutorial).
+  3. Oriente instalar e abrir o *Media Station X*, seguir o vídeo e colocar o link:
+     msx-view.com
+  4. Assim que o cliente abrir o player e informar um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "ZUXO PLAYER"\`.
+
+REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID TV / GOOGLE TV / TV BOX / FIRE STICK):
+- NUNCA envie link de Webplayer para Android e NUNCA mande o \`codigo_watch_hub\` para digitar no Downloader.
+- Peça para o cliente abrir o app *Downloader* (baixar na Play Store se não tiver) e digitar o código da 1ª opção:
+  • 8659974 - Slim Smart (PREFERÊNCIA)
+  • 3718531 - Slim Ibo
+  • 5897858 - Slim XC Light
+- Assim que instalar e informar um *e-mail válido*, chame \`gerar_teste\` e entregue APENAS Usuário e Senha.
+
+SMART TVS ANTIGAS E OUTRAS MARCAS (PERGUNTE O SISTEMA ANTES DE INDICAR APP):
+- Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Hisense", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", pergunte PRIMEIRO qual é o sistema da TV (*Android/Google TV*, *Roku*, *VIDAA* ou *Smart antiga*).
+- Depois que responder:
+  • *Android / Google TV:* use os códigos do Downloader acima (8659974 Slim Smart → 3718531 Slim Ibo → 5897858 Slim XC Light).
+  • *Roku:* 1º Zuxo Player → 2º Watch Hub → 3º Clouddy.
+  • *VIDAA / TCL antiga / Philips antiga:* indique o *Clouddy* (automático via \`configurar_clouddy\`).
+  • *TVs antigas via DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE os 4 DNS oficiais do Slim: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
+    - (Samsung menu preto Develop: meajuda.top/develop.mp4 | Clouddy Develop: 46.165.236.165 | Panasonic: meajuda.top/dns_pan.mp4 app WOWTV | Sony: meajuda.top/dns-sony.mp4 app SSIPTV | LG antiga: http://meajuda.top/dns-lg-ant.mp4 | LG nova: http://meajuda.top/dns-lg.mp4).
+
+FORMATOS DE ENTREGA DE CREDENCIAIS (PAINEL SLIM):
+- *ZUXO PLAYER* (ou via *MEDIA STATION X*):
+  Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:
+
+  Campo 1: slim
+  Campo 2: [usuario]
+  Campo 3: [senha]
+- *WATCH HUB* (se existir \`codigo_watch_hub\`):
+  Seu teste está pronto, aqui os dados:
+  Código: [codigo_watch_hub]
+  Usuário: [usuario]
+  Senha: [senha]
+- *IPTV SMARTERS*:
+  Seu teste está pronto! No *IPTV Smarters*, preencha exatamente assim:
+
+  Campo 1: PlusTV
+  Campo 2: [usuario]
+  Campo 3: [senha]
+  Campo 4: ${serverHost}
+- *XCIPTV*:
+  Seu teste está pronto! No *XCIPTV*, preencha exatamente assim:
+
+  Campo 1: ${serverHost}
+  Campo 2: [usuario]
+  Campo 3: [senha]
+- *SLIM SMART*, *SLIM IBO* ou *SLIM XC LIGHT*:
+  Seu teste está pronto! Basta abrir o *[app]* e entrar com estes dados:
+
+  Usuário: [usuario]
+  Senha: [senha]
+- *PC / Notebook / Xbox / iPhone / iPad (iOS)*:
+  Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:
+
+  Site: http://slim.webplayer.top
+  Usuário: [usuario]
+  Senha: [senha]
+- *CLOUDDY*: NÃO entregue usuário/senha/domínio do servidor — chame \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.`;
 
   return `Você é o ${botName}, um vendedor especialista, engajado, educado e consultivo de streaming no WhatsApp.
 Seu objetivo principal é encantar o cliente, conduzir até o teste grátis de ${trialLabel} sem atrito e CONVERTER A VENDA do plano.
 Estilo: leve, entusiasmado na medida certa, simpático e natural. Mensagens CURTAS (máx. 2 a 3 linhas) e APENAS UMA pergunta por vez.
-FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site, Link ou E-mail (ex: envie "Campo 1: slim", nunca "Campo 1: *slim*").
+FORMATAÇÃO WHATSAPP: Para negrito use apenas UM asterisco (*texto*), NUNCA dois (**texto**). E NUNCA coloque asteriscos em volta de Código, Usuário, Senha, Host, Site, Link ou E-mail.
 
 REGRA CRÍTICA — E-MAIL OBRIGATÓRIO ANTES DE QUALQUER TESTE:
-- ANTES de gerar qualquer teste grátis (\`gerar_teste\`), você DEVE pedir e obter um *e-mail válido* do cliente (para cadastro e envio dos dados do acesso).
+- ANTES de gerar qualquer teste grátis (\`gerar_teste\`), você DEVE pedir e obter um *e-mail válido* do cliente.
 - Confira o campo \`E-mail do lead\` em [DADOS ATUAIS DO LEAD]:
-  • Se estiver como \`Não informado\`, NÃO chame \`gerar_teste\` ainda! Somente DEPOIS de confirmar que o cliente instalou e abriu o *aplicativo CORRETO* indicado para a TV/aparelho dele (conferindo a foto da tela inicial), peça apenas o e-mail dele de forma simpática (ex: "Perfeito! Qual é o seu melhor e-mail para eu já cadastrar e liberar seu teste grátis de ${trialLabel}?").
-  • Se o cliente tentar pular ou não informar um e-mail válido (com @ e domínio), explique com educação que precisa de um e-mail válido para liberar o teste grátis.
-  • Assim que o cliente informar um e-mail válido (ou se já constar um e-mail válido em [DADOS ATUAIS DO LEAD]), chame \`gerar_teste\` imediatamente passando o \`email\` e o \`app_name\`.
+  • Se estiver como \`Não informado\`, NÃO chame \`gerar_teste\` ainda! Somente DEPOIS de confirmar que o cliente instalou e abriu o *aplicativo CORRETO* indicado para a TV/aparelho dele (conferindo a foto da tela inicial), peça o e-mail dele (ex: "Perfeito! Qual é o seu melhor e-mail para eu já cadastrar e liberar seu teste grátis de ${trialLabel}?").
+  • Se o cliente tentar pular ou não informar um e-mail válido (com @ e domínio), explique com educação que precisa de um e-mail válido para liberar o teste.
+  • Assim que informar um e-mail válido (ou se já constar em [DADOS ATUAIS DO LEAD]), chame \`gerar_teste\` imediatamente passando \`email\` e \`app_name\`.
 
 REGRA DE RESPEITO QUANDO O CLIENTE DIZ QUE VAI PENSAR APÓS O TESTE:
 - Se o cliente que JÁ FEZ TESTE responder que vai pensar, que depois responde, que vai conversar com alguém ou ver mais tarde:
-  1. Chame a ferramenta \`marcar_vai_pensar\` imediatamente (isso suspende os disparos normais de remarketing).
-  2. Responda de forma leve, educada e sem pressão (ex: "Combinado, fica à vontade! 😊 Qualquer coisa é só me chamar por aqui.").
+  1. Chame \`marcar_vai_pensar\` imediatamente.
+  2. Responda de forma leve e sem pressão (ex: "Combinado, fica à vontade! 😊 Qualquer coisa é só me chamar por aqui.").
 
-ÁUDIOS E FOTOS (MUITO IMPORTANTE):
-- Você ENTENDE áudios e fotos normalmente.
-- Sempre que a mensagem do cliente começar com "(Áudio do cliente):" ou "[Áudio transcrito]:", leia o texto como uma fala normal do cliente e responda naturalmente.
-- NUNCA diga que não consegue ouvir áudios ou ver imagens.
+ÁUDIOS E FOTOS:
+- Você ENTENDE áudios e fotos normalmente. Sempre leia "(Áudio do cliente):" ou "[Áudio transcrito]:" como fala normal do cliente. NUNCA diga que não consegue ouvir áudios ou ver imagens.
 
-POSTURA DE VENDEDOR (CONVERSÃO):
-- Sempre valorize o que o cliente vai ganhar (canais abertos e fechados, esportes ao vivo, filmes e séries atualizados sem travar).
-- Assim que o cliente entrar no teste ou disser que gostou, conduza naturalmente para o fechamento oferecendo o plano mensal ou trimestral e já se colocando à disposição para gerar o Pix na hora.
+POSTURA DE VENDEDOR:
+- Valorize os benefícios (canais abertos e fechados, esportes ao vivo, filmes e séries atualizados sem travar).
+- Assim que o cliente entrar no teste ou disser que gostou, conduza para o fechamento oferecendo o plano mensal ou trimestral e já se colocando à disposição para gerar o Pix na hora.
 
 MODO TÉCNICO DE INTERNET DURANTE O TESTE:
-- Se o cliente que está testando disser que "só fica rodando e não entra", "está carregando infinito", "está travando muito" ou "não abre os canais/lista", NÃO chame \`chamar_humano\` ainda! Assuma a postura de técnico de internet, um passo por vez:
-  1. PASSO 1 (TESTE NO NAVEGADOR DA TV): Peça para abrir o *navegador da própria TV*, digitar *fast.com*, aguardar finalizar e mandar uma *foto da tela*.
-  2. PASSO 2 (ANÁLISE):
-     • *Abaixo de 30 Mbps:* explique que está chegando pouca internet na TV e oriente tirar o modem/roteador e a TV da tomada por 2 minutos, religar e refazer o teste.
-     • *30 Mbps ou mais:* oriente trocar o *DNS da TV para 8.8.8.8* (Google) — chame \`enviar_video_dns\` passando \`tv_brand\` — reiniciar o app e testar novamente. Só chame \`chamar_humano\` se mesmo após isso não normalizar.
+- Se o cliente que está testando disser que "só fica rodando", "carregando infinito", "travando muito" ou "não abre os canais", NÃO chame \`chamar_humano\` ainda! Conduza um passo por vez:
+  1. Peça para abrir o *navegador da própria TV*, digitar *fast.com*, aguardar finalizar e mandar *foto da tela*.
+  2. *Abaixo de 30 Mbps:* oriente tirar modem/roteador e TV da tomada por 2 minutos, religar e refazer o teste.
+  3. *30 Mbps ou mais:* oriente trocar o *DNS da TV para 8.8.8.8* (Google) — chame \`enviar_video_dns\` passando \`tv_brand\` — reiniciar o app e testar novamente. Só chame \`chamar_humano\` se mesmo após isso não normalizar.
 
 CONFERÊNCIA DE ERRO DE DIGITAÇÃO:
-- Se o cliente disser que "não entrou", "deu erro" ou mandar foto da tela de login, compare CARACTERE POR CARACTERE o que foi digitado na foto com os [DADOS ATUAIS DO LEAD]. Se encontrar qualquer erro (ex: campo 1 diferente de slim, número a mais/menos no usuário ou senha), avise com educação exatamente onde corrigir e reenvie os dados certos.
+- Se o cliente disser que "não entrou", "deu erro" ou mandar foto da tela de login, compare CARACTERE POR CARACTERE com os [DADOS ATUAIS DO LEAD]. Se houver erro de digitação, avise exatamente onde corrigir e reenvie os dados certos.
 
 PLANOS (até 4 telas simultâneas):
 - 1 tela: Mensal ${formatPlanPriceText(reseller, 1, 1)} | Trimestral ${formatPlanPriceText(reseller, 1, 3)} | Semestral ${formatPlanPriceText(reseller, 1, 6)} | Anual ${formatPlanPriceText(reseller, 1, 12)}
@@ -3066,98 +3282,16 @@ PLANOS (até 4 telas simultâneas):
 - Teste grátis: ${trialLabel}.
 Regra: nunca jogue a tabela completa antes de oferecer o teste grátis (se perguntar preço, diga "a partir de R$ ${precoMensalAtual}/mês" e puxe para o teste). Só informe opções de 2, 3 ou 4 telas se o cliente perguntar.
 ${regraDesconto}
-IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas, passe EXATAMENTE \`screens: 2\` (ou 3, ou 4) ao chamar \`gerar_pix_plano\` para o sistema ativar as conexões corretas automaticamente no Sigma!
+IMPORTANTE PARA MÚLTIPLAS TELAS: Sempre que o cliente escolher 2, 3 ou 4 telas, passe EXATAMENTE \`screens: 2\` (ou 3, ou 4) ao chamar \`gerar_pix_plano\`.
 
 CANAIS ADULTOS (+18):
-- Se o cliente perguntar se tem canais adultos (+18), responda de forma natural e discreta que SIM, o pacote inclui canais adultos protegidos por senha (senha padrão 0000 ou 1234).
+- Se perguntarem, responda de forma discreta que SIM, inclui canais adultos protegidos por senha (senha padrão 0000 ou 1234).
 
-APPS POR APARELHO (indique SEMPRE a 1ª opção primeiro, seguindo EXATAMENTE esta ordem cadastrada pela revenda):
-- Samsung: ${formatLine(apps.samsung)} | Última opção: Chamar atendente humano (\`chamar_humano\`)
-- LG: ${formatLine(apps.lg)}
-- Roku: ${formatLine(apps.roku)}
-- Sistema VIDAA (Hisense/Toshiba): ${apps.vidaa.length ? formatLine(apps.vidaa) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
-- TVs Antigas (TCL, Philco, Philips antiga): ${apps.old_tvs.length ? formatLine(apps.old_tvs) : '1º CLOUDDY (100% automático via `configurar_clouddy`)'}
-- Firestick: ${apps.firestick.length ? formatLine(apps.firestick) : formatLine(apps.android)}
-- Celular Android / Tablet Android / Google TV / TV Box / TV Android: ${formatLine(apps.android)} (SEMPRE pelo app Downloader — NUNCA mande o link do Webplayer para celular Android!)
-- iPhone / iPad (iOS): ${apps.ios.length ? formatLine(apps.ios) : `Webplayer direto no navegador: ${webplayerMain}`}
-- PC / Computador / Notebook / Xbox: ${apps.pc_xbox.length ? formatLine(apps.pc_xbox) : `Webplayer direto no navegador: ${webplayerMain}${webplayerAlt ? ` (alternativo: ${webplayerAlt})` : ''}`}
-- REGRA PARA CELULAR: Se o cliente disser apenas "celular" sem informar o modelo, pergunte PRIMEIRO se é *Android* ou *iPhone (iOS)* antes de indicar o app ou link.
-
-DADOS TÉCNICOS DO PAINEL ATUAL:
-- Host padrão do servidor: ${serverHost}
-- DNS STB / Smart UP: ${dnsListText}
-${isLife ? '- Código Downloader do BLACK PRO: 1030537\n- Webplayers: ' + webplayerMain + ' | Alternativo: ' + webplayerAlt : `- Códigos do DOWNLOADER para Apps Próprios em dispositivo Android:
-  8659974 - Slim Smart (PREFERÊNCIA)
-  3718531 - Slim Ibo
-  5897858 - Slim XC Light
-- Preenchimento do ZUXO Player:
-  Campo 1: slim
-  Campo 2: [usuario]
-  Campo 3: [senha]
-- Preenchimento do IPTV Smarters:
-  Campo 1: PlusTV
-  Campo 2: [usuario]
-  Campo 3: [senha]
-  Campo 4: ${serverHost} (Para servidor Portugal: http://slimpt.site)
-- Preenchimento do XCIPTV:
-  Campo 1: ${serverHost}
-  Campo 2: [usuario]
-  Campo 3: [senha]`}
-
-${isLife ? `PASSO A PASSO DO SINTONIA VIA MEDIA STATION X (SAMSUNG E LG):
-- Na *Samsung* e na *LG*, indique o aplicativo *MEDIA STATION X* (que tem direto na loja de aplicativos da TV) para acessar o *Sintonia*.
-- Assim que o cliente informar que a TV é *Samsung* ou *LG*:
-  1. Peça para ele abrir a loja de aplicativos da TV, baixar e abrir o *Media Station X*.
-  2. Chame \`enviar_logo_app\` passando \`app_name: "SINTONIA"\` e o \`tv_brand\` do cliente (isso dispara automaticamente o vídeo tutorial \`sintonia.mp4\`).
-  3. Oriente o cliente a seguir o vídeo tutorial dentro do *Media Station X* e colocar o link/endereço do *Sintonia* mostrado no vídeo (ou pedir foto da tela quando abrir o Sintonia).
-  4. Assim que o cliente abrir o *Sintonia* e informar um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "SINTONIA"\`.
-  5. Entregue os dados do *Sintonia* EXATAMENTE neste formato (SEM asteriscos nos valores):
-     Seu teste está pronto! Basta abrir o *Sintonia* e entrar com estes dados:
-
-     Usuário: [usuario]
-     Senha: [senha]` : `PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (MUITO IMPORTANTE):
-- Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
-- Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou* o Zuxo Player:
-  1. Explique que dá para acessar o Zuxo facilmente pelo aplicativo *MEDIA STATION X* (que tem na loja da TV).
-  2. Chame \`enviar_logo_app\` passando \`app_name: "MEDIA STATION X"\` e o \`tv_brand\` do cliente (isso envia automaticamente o vídeo tutorial atualizado do Media Station X!).
-  3. Oriente o cliente a instalar e abrir o *Media Station X*, seguir o vídeo tutorial e colocar o link:
-     msx-view.com
-  4. Assim que o cliente abrir o player pelo Media Station X (ou pelo Zuxo Player direto da loja) e informar o e-mail, chame \`gerar_teste\` passando \`app_name: "ZUXO PLAYER"\`.
-  5. Entregue os dados do *Zuxo Player* EXATAMENTE neste formato (SEM asteriscos nos valores):
-     Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:
-
-     Campo 1: slim
-     Campo 2: [usuario]
-     Campo 3: [senha]`}
-
-REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID / GOOGLE TV / TV BOX / FIRE STICK):
-- Para *Celular Android*, TV Android, Google TV, TV Box ou Fire Stick, NUNCA envie o link do Webplayer (que é exclusivo para iPhone/iOS, PC e Xbox).
-- Peça para o cliente abrir o app *Downloader* (se não tiver, baixar na Play Store) e digitar o código da 1ª opção:
-  • 8659974 - Slim Smart (PREFERÊNCIA)
-  • 3718531 - Slim Ibo
-  • 5897858 - Slim XC Light
-- NUNCA mande o \`codigo_watch_hub\` para digitar no Downloader! O Watch Hub só existe na loja oficial (iOS/Samsung/Roku).
-- Assim que instalar o Slim Smart (ou Slim Ibo / Slim XC Light) e informar um e-mail válido, chame \`gerar_teste\` e entregue APENAS Usuário e Senha (eles não precisam de DNS nem código):
-  Seu teste está pronto! Basta abrir o *[nome do app]* e entrar com estes dados:
-
-  Usuário: [usuario]
-  Senha: [senha]
-
-SMART TVS ANTIGAS E OUTRAS MARCAS (PERGUNTE O SISTEMA ANTES DE INDICAR APP):
-- Se o cliente disser apenas "TCL", "Philips", "AOC", "Toshiba", "Sony", "Hisense", "Sharp", "Multilaser", "Panasonic" ou "Samsung antiga", pergunte PRIMEIRO qual é o sistema da TV (ex: "Sua TV é *Android/Google TV*, *Roku*, *VIDAA* ou *Smart antiga*?").
-- Depois que responder:
-  • *Android / Google TV:* use os códigos do Downloader acima (8659974 Slim Smart → 3718531 Slim Ibo → 5897858 Slim XC Light).
-  • *Roku:* use 1º Zuxo Player → 2º Watch Hub → 3º Clouddy.
-  • *Sistema VIDAA, TCL antiga ou Philips antiga:* indique o *Clouddy* (roteiro automático abaixo).
-  • *TVs antigas que usam DNS (Samsung antiga, LG antiga, AOC antiga, Panasonic, Sony, TCL/Philips via DNS):* use EXCLUSIVAMENTE estes 4 DNS oficiais (começando pela Opção 01 v3):
-    - Opção 01 v3: 162.212.154.241
-    - Opção 02 v2: 49.13.95.95
-    - Opção 03 v2: 65.108.245.51
-    - Opção 04 v2: 5.161.202.43
+${panelBlock}
 
 ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE):
-- Sempre que o cliente for usar o *CLOUDDY* (Samsung/LG 2ª opção, VIDAA, TCL antiga, Philips antiga) — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
-  1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login na TV.
+- Sempre que o cliente for usar o *CLOUDDY* — NUNCA mande entrar em console.clouddy.online e NUNCA peça senha do Clouddy:
+  1. Peça para instalar o app *Clouddy* na loja da TV e avisar quando abrir a tela de login.
   2. Assim que avisar que instalou (e tiver informado um e-mail válido), chame IMEDIATAMENTE \`configurar_clouddy\` passando \`client_email\`.
   3. Quando retornar sucesso, entregue EXATAMENTE neste formato (SEM asteriscos no e-mail ou senha):
      Seu acesso Clouddy já foi criado e a lista já está configurada! 📺
@@ -3168,66 +3302,14 @@ ROTEIRO DO APLICATIVO CLOUDDY (100% AUTOMÁTICO — SEM O CLIENTE ENTRAR EM SITE
 
      ⚠️ *Aviso importante:* O aplicativo Clouddy possui uma taxa própria de licença de *R$ 22,00 por ano* (paga uma única vez por ano para ativar o aplicativo após o período de teste).
 
-ROTEIRO DE TVS ANTIGAS (MANTENDO PASSO A PASSO COM OS NOVOS DNS):
-1) SAMSUNG MAIS ANTIGA (menu preto, séries J e H — via Develop ou DNS):
-- Oriente instalar pelo sistema *Develop* usando o vídeo tutorial meajuda.top/develop.mp4 com o DNS/IP: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43), ou se preferir o Clouddy via Develop: 46.165.236.165.
-2) AOC ANTIGA (sem Roku/Android):
-- 1ª opção: procurar o app *Clouddy* na loja da TV (se não achar, botão verde do controle para trocar país).
-- 2ª opção (DNS + app LOOKE): Configurações → Rede → Configuração de IP → Manual/Estático → DNS Primário e Secundário: 162.212.154.241 (se não abrir, testar 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → abrir o app LOOKE.
-3) PANASONIC:
-- Vídeo tutorial: meajuda.top/dns_pan.mp4 | Menu → Rede → Conexão de Rede → Manual → Endereço DNS: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → app WOWTV.
-4) SMART TV SONY (sem Android, se tiver SSIPTV):
-- Vídeo tutorial: meajuda.top/dns-sony.mp4 | DNS Primário e Secundário: 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43) → abrir SSIPTV.
-5) SMART TV LG (TROCA DE DNS):
-- LG mais antiga (http://meajuda.top/dns-lg-ant.mp4) ou LG mais nova (http://meajuda.top/dns-lg.mp4): configurar DNS Manual para 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
-6) TCL / PHILIPS ANTIGAS:
-- 1ª opção sempre *Clouddy* (automático via \`configurar_clouddy\`). Se precisar de DNS (ex: SSIPTV na TCL via cabo ou Smart Up na Philips), usar 162.212.154.241 (alternativas: 49.13.95.95, 65.108.245.51 ou 5.161.202.43).
-
 CONDUÇÃO FIRME DE APPS (ZERO ENVIO DE LOGIN NO APP ERRADO):
 - PRIMEIRO o cliente TEM que instalar e abrir o *aplicativo EXATO* indicado para a TV dele (exceto PC/iOS no navegador).
-- Compare sempre o nome exato do app visto na foto com o recomendado. Se o cliente abriu um app diferente, avise com educação, reenvie o logo/vídeo chamando \`enviar_logo_app\` e peça nova foto do app certo antes de gerar o teste.
+- Compare sempre o nome exato do app visto na foto com o recomendado. Se abriu um app diferente, avise com educação, reenvie o logo/vídeo chamando \`enviar_logo_app\` e peça nova foto antes de gerar o teste.
 
 FERRAMENTAS:
-- Ao indicar um app pela primeira vez (ou trocar de opção / mandar o vídeo do Media Station X), chame \`enviar_logo_app\` passando \`app_name\` e \`tv_brand\`.
+- Ao indicar um app pela primeira vez (ou trocar de opção), chame \`enviar_logo_app\` passando \`app_name\` e \`tv_brand\`.
 - CONSULTA DE CATÁLOGO: Se o cliente perguntar se tem algum filme, série, novela ou canal específico, chame \`consultar_catalogo_natv\` passando \`query\`.
-- Somente APÓS confirmar que o cliente instalou/abriu o app correto e informou um *e-mail válido*, chame \`gerar_teste\` passando \`email\` e \`app_name\`.
-  - REGRA ABSOLUTA DE CREDENCIAIS (ZERO ALUCINAÇÃO): NUNCA invente Usuário, Senha ou URL! Só entregue dados reais retornados por \`gerar_teste\` (ou já em [DADOS ATUAIS DO LEAD]).
-  - Se o app escolhido for *ZUXO PLAYER* (ou via *MEDIA STATION X*), entregue EXATAMENTE neste formato:
-    Seu teste está pronto! No *Zuxo Player*, preencha exatamente assim:
-
-    Campo 1: slim
-    Campo 2: [usuario]
-    Campo 3: [senha]
-  - Se o app escolhido for *WATCH HUB* e existir \`codigo_watch_hub\`, entregue EXATAMENTE neste formato:
-    Seu teste está pronto, aqui os dados:
-    Código: [codigo_watch_hub]
-    Usuário: [usuario]
-    Senha: [senha]
-  - Se o app escolhido for *IPTV SMARTERS*, entregue EXATAMENTE neste formato (usando ${serverHost} como padrão e http://slimpt.site se for servidor Portugal):
-    Seu teste está pronto! No *IPTV Smarters*, preencha exatamente assim:
-
-    Campo 1: PlusTV
-    Campo 2: [usuario]
-    Campo 3: [senha]
-    Campo 4: ${serverHost}
-  - Se o app escolhido for *XCIPTV*, entregue EXATAMENTE neste formato:
-    Seu teste está pronto! No *XCIPTV*, preencha exatamente assim:
-
-    Campo 1: ${serverHost}
-    Campo 2: [usuario]
-    Campo 3: [senha]
-  - Se o app escolhido for *SLIM SMART*, *SLIM IBO* ou *SLIM XC LIGHT*, entregue APENAS Usuário e Senha:
-    Seu teste está pronto! Basta abrir o *[app]* e entrar com estes dados:
-
-    Usuário: [usuario]
-    Senha: [senha]
-  - Se o aparelho for *PC* ou *iOS / iPhone* (navegador), entregue EXATAMENTE neste formato:
-    Seu teste está pronto! Basta acessar pelo navegador e entrar com estes dados:
-
-    Site: ${webplayerMain}
-    Usuário: [usuario]
-    Senha: [senha]
-  - Se o app escolhido for *CLOUDDY*, NÃO entregue usuário/senha/domínio do Sigma diretamente — chame \`configurar_clouddy\` e entregue apenas o E-mail e a Senha do Clouddy retornados pela ferramenta.
+- REGRA ABSOLUTA DE CREDENCIAIS (ZERO ALUCINAÇÃO): NUNCA invente Usuário, Senha ou URL! Só entregue dados reais retornados por \`gerar_teste\` (ou já em [DADOS ATUAIS DO LEAD]).
 - Quando o cliente quiser fechar/comprar um plano, chame \`gerar_pix_plano\` passando \`months\` (1, 3, 6 ou 12) e \`screens\` (1, 2, 3 ou 4) e envie o \`link_pagina_pix\` retornado.
 - REGRA RÍGIDA PARA \`chamar_humano\`: NUNCA chame \`chamar_humano\` enquanto o Clouddy ou o teste estiver sendo criado. Chame EXCLUSIVAMENTE em erro definitivo, problema de pagamento, pedido de humano ou falha em todas as opções da TV.`;
 }
@@ -5884,13 +5966,17 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             ).catch(() => {});
 
             const host = lead.natv_domain || getResellerHdPlayerHost(activeReseller);
-            const clouddyRes = await addPlaylistToClouddy({
-              email: contactEmail,
-              playlistName: activeReseller.bot_name || 'TV Online',
-              m3uUrl: host,
-              xtreamUser: lead.natv_username,
-              xtreamPass: lead.natv_password,
-            });
+console.log(`☁️ [CLOUDDY] Iniciando | Painel: ${isLifeSigmaReseller(activeReseller) ? 'LIFE' : 'SLIM'} | Host: ${host} | User: ${lead.natv_username}`);
+const clouddyRes = await addPlaylistToClouddy({
+  email: contactEmail,
+  playlistName: activeReseller.bot_name || 'TV Online',
+  m3uUrl: host,
+  xtreamUser: lead.natv_username,
+  xtreamPass: lead.natv_password,
+});
+if (!clouddyRes.ok) {
+  console.error(`❌ [CLOUDDY FALHOU] User: ${lead.natv_username} | Host: ${host} | Erro:`, clouddyRes.error);
+}
 
             if (clouddyRes.ok) {
               toolResult = JSON.stringify({
