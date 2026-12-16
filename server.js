@@ -9600,11 +9600,35 @@ app.get('/admin-secreto', async (req, res) => {
       <button type="button" id="btnVincularCampanhaMeta" onclick="vincularCampanhaMeta()" style="width:100%;padding:12px;border:none;border-radius:10px;background:#eab308;color:#000;font-weight:700;font-size:14px;cursor:pointer">
         Vincular Campanha Agora
       </button>
+      
+      <button type="button" onclick="desvincularCampanhaMeta()" style="width:100%;margin-top:8px;padding:10px;border:1px solid #ef4444;border-radius:10px;background:transparent;color:#f87171;font-weight:700;font-size:13px;cursor:pointer">
+  Desvincular Campanha Atual
+</button>
 
       <p id="adsLinkFeedback" style="margin:10px 0 0 0;font-size:13px;color:#9ca3af;word-break:break-word"></p>
     </div>
 
     <script>
+    async function desvincularCampanhaMeta() {
+  const feedback = document.getElementById('adsLinkFeedback');
+  const reseller_id = document.getElementById('adsLinkResellerId')?.value || '';
+  if (!reseller_id) {
+    feedback.style.color = '#f87171';
+    feedback.textContent = 'Selecione o revendedor primeiro.';
+    return;
+  }
+  if (!confirm('Desvincular a campanha atual desta revenda?')) return;
+  const resp = await fetch('/api/admin/ads/unlink-campaign?key=${encodeURIComponent(providedKey)}', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reseller_id })
+  });
+  const data = await resp.json();
+  feedback.style.color = data.ok ? '#4ade80' : '#f87171';
+  feedback.textContent = data.message || data.error;
+}
+    
+    
       async function setPanel(reseller_id, panel) {
         const r = await fetch('/admin-secreto/set-panel?key=${encodeURIComponent(providedKey)}', {
           method: 'POST',
