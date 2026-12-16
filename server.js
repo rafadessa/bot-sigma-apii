@@ -22,7 +22,6 @@ const app = express();
 app.use(cors());
 
 // Webhook de entrada do Sigma (DEVE vir antes de express.json para validar HMAC no body bruto)
-// Obs: configure a URL deste webhook manualmente no painel Sigma; /me/webhooks* exige sessão do painel.
 const processedSigmaEvents = new Set();
 app.post('/api/webhooks/sigma', express.raw({ type: 'application/json', limit: '2mb' }), (req, res) => {
   const sigHeader = req.header('x-sigma-signature') || '';
@@ -88,7 +87,7 @@ app.use('/audios', express.static(AUDIOS_DIR));
 app.get('/', (req, res) =>
   res.json({
     status: 'ok',
-    app: 'API do Sérgio v1.2 (Tabela de Planos Atualizada + Multi-Revendas Sigma/Notifique)',
+    app: 'API do Sérgio v1.3 (Painéis Isolados + Avisos Separados + Pausa Total)',
   })
 );
 
@@ -164,8 +163,6 @@ function getTrialLabelForReseller(reseller) {
 }
 
 function getSigmaTokenForReseller(reseller) {
-  // Isolamento multi-revendas: cada revendedor usa SOMENTE o próprio token Sigma salvo no banco.
-  // process.env.SIGMA_API_TOKEN fica reservado apenas para o monitor de saúde do painel.
   return String(reseller?.natv_api_key || '').trim();
 }
 
@@ -304,7 +301,7 @@ function getResellerApps(reseller, filterMaxPlayer = false) {
       ? cfg[key]
       : fallback;
 
-  return {
+  const raw = {
     samsung: pickList('samsung', defaults.samsung),
     roku: pickList('roku', defaults.roku),
     lg: pickList('lg', defaults.lg),
@@ -314,6 +311,23 @@ function getResellerApps(reseller, filterMaxPlayer = false) {
     firestick: pickList('firestick', defaults.android),
     ios: pickList('ios', []),
     pc_xbox: pickList('pc_xbox', []),
+  };
+
+  if (!filterMaxPlayer || reseller?.maxplayer_token) return raw;
+
+  const withoutMax = (list) =>
+    list.filter((a) => !String(a.name || '').toUpperCase().includes('MAXPLAYER'));
+
+  return {
+    samsung: withoutMax(raw.samsung),
+    roku: withoutMax(raw.roku),
+    lg: withoutMax(raw.lg),
+    android: withoutMax(raw.android),
+    vidaa: withoutMax(raw.vidaa),
+    old_tvs: withoutMax(raw.old_tvs),
+    firestick: withoutMax(raw.firestick),
+    ios: withoutMax(raw.ios),
+    pc_xbox: withoutMax(raw.pc_xbox),
   };
 }
 
@@ -477,65 +491,6 @@ function getResellerFollowupSettings(reseller) {
   return { enabled, audience, audio_voice };
 }
 
-const DEFAULT_APPS_CONFIG = {
-  samsung: [
-    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
-    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Crie sua conta no Clouddy e informe o e-mail para configuração' },
-    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na loja da TV' },
-  ],
-  roku: [
-    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
-    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na loja Roku' },
-  ],
-  lg: [
-    { name: 'ZUXO PLAYER', logo: `${BASE_URL}/logos/zuxo-player.png`, instructions: 'Preencha: Campo 1: slim | Campo 2: usuário | Campo 3: senha' },
-    { name: 'CLOUDDY', logo: `${BASE_URL}/logos/clouddy.png`, instructions: 'Crie sua conta no Clouddy e informe o e-mail para configuração' },
-    { name: 'WATCH HUB', logo: `${BASE_URL}/logos/watch-hub.png`, instructions: 'Informe o código do provedor na LG Content Store' },
-  ],
-  android: [
-    { name: 'SLIM SMART', logo: `${BASE_URL}/logos/slim-smart.png`, instructions: 'Via app Downloader usando o código 8659974 (PREFERÊNCIA)' },
-    { name: 'SLIM IBO', logo: `${BASE_URL}/logos/slim-ibo.png`, instructions: 'Via app Downloader usando o código 3718531' },
-    { name: 'SLIM XC LIGHT', logo: `${BASE_URL}/logos/slim-xc-light.png`, instructions: 'Via app Downloader usando o código 5897858' },
-  ],
-};
-
-function getResellerApps(reseller, filterMaxPlayer = false) {
-  const cfg = reseller?.custom_apps;
-  const pickList = (key, fallback = []) =>
-    cfg && typeof cfg === 'object' && Array.isArray(cfg[key]) && cfg[key].length
-      ? cfg[key]
-      : fallback;
-
-  const raw = {
-    samsung: pickList('samsung', DEFAULT_APPS_CONFIG.samsung),
-    roku: pickList('roku', DEFAULT_APPS_CONFIG.roku),
-    lg: pickList('lg', DEFAULT_APPS_CONFIG.lg),
-    android: pickList('android', DEFAULT_APPS_CONFIG.android),
-    vidaa: pickList('vidaa', []),
-    old_tvs: pickList('old_tvs', []),
-    firestick: pickList('firestick', []),
-    ios: pickList('ios', []),
-    pc_xbox: pickList('pc_xbox', []),
-  };
-
-  if (!filterMaxPlayer || reseller?.maxplayer_token) return raw;
-
-  const withoutMax = (list) =>
-    list.filter((a) => !String(a.name || '').toUpperCase().includes('MAXPLAYER'));
-
-  return {
-    samsung: withoutMax(raw.samsung),
-    roku: withoutMax(raw.roku),
-    lg: withoutMax(raw.lg),
-    android: withoutMax(raw.android),
-    vidaa: withoutMax(raw.vidaa),
-    old_tvs: withoutMax(raw.old_tvs),
-    firestick: withoutMax(raw.firestick),
-    ios: withoutMax(raw.ios),
-    pc_xbox: withoutMax(raw.pc_xbox),
-  };
-}
-
 function auth(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Token não fornecido' });
@@ -592,6 +547,7 @@ app.post('/api/auth/login', async (req, res) => {
         has_maxplayer_token: Boolean(user.maxplayer_token),
         has_mp_token: Boolean(user.mp_access_token),
         support_whatsapp: user.support_whatsapp || '',
+        alerts_whatsapp: user.alerts_whatsapp || '',
         bot_name: user.bot_name || DEFAULT_BOT_NAME,
         is_vip: isVipReseller(user),
         trial: getTrialStatus(user),
@@ -666,6 +622,7 @@ async function handleSigmaTokenLogin(req, res) {
         has_maxplayer_token: Boolean(user.maxplayer_token),
         has_mp_token: Boolean(user.mp_access_token),
         support_whatsapp: user.support_whatsapp || '',
+        alerts_whatsapp: user.alerts_whatsapp || '',
         bot_name: user.bot_name || DEFAULT_BOT_NAME,
         is_vip: isVipReseller(user),
         trial: getTrialStatus(user),
@@ -684,7 +641,7 @@ async function handleSigmaTokenLogin(req, res) {
 app.post('/api/auth/natv-login', handleSigmaTokenLogin);
 app.post('/api/auth/sigma-login', handleSigmaTokenLogin);
 
-// Login 1-clique com Chave de API do Gestor Notifique (para revendas sem Reseller API do Sigma)
+// Login 1-clique com Chave de API do Gestor Notifique
 app.post('/api/auth/notifique-login', async (req, res) => {
   const rawToken = String(
     req.body?.notifique_token ||
@@ -780,6 +737,7 @@ app.post('/api/auth/notifique-login', async (req, res) => {
         has_maxplayer_token: Boolean(user.maxplayer_token),
         has_mp_token: Boolean(user.mp_access_token),
         support_whatsapp: user.support_whatsapp || '',
+        alerts_whatsapp: user.alerts_whatsapp || '',
         bot_name: user.bot_name || DEFAULT_BOT_NAME,
         is_vip: isVipReseller(user),
         trial: getTrialStatus(user),
@@ -842,7 +800,6 @@ app.post('/api/natv/validate', auth, handleSigmaValidate);
 app.post('/api/sigma/validate', auth, handleSigmaValidate);
 app.post('/api/integrations/sigma', auth, handleSigmaValidate);
 
-// Catálogo de servidores, pacotes e DNS do revendedor no Sigma
 app.get('/api/sigma/catalog', auth, async (req, res) => {
   try {
     const r = await pool.query(
@@ -869,7 +826,6 @@ app.get('/api/sigma/catalog', auth, async (req, res) => {
   }
 });
 
-// Salvar servidor/pacote padrão de teste e pacotes pagos (1m, 3m, 6m, 12m) do revendedor
 app.post('/api/sigma/config', auth, async (req, res) => {
   const { sigma_server_id, sigma_trial_package_id, sigma_paid_packages } = req.body || {};
   try {
@@ -1038,7 +994,7 @@ async function syncClientToInove(reseller, lead, months, screens) {
           body: JSON.stringify({
             externalId,
             expiresAt,
-            notes: `Renovado via José (${months}m / ${screens} tela(s))`,
+            notes: `Renovado via Sérgio (${months}m / ${screens} tela(s))`,
           }),
         }
       );
@@ -1058,7 +1014,7 @@ async function syncClientToInove(reseller, lead, months, screens) {
           ...(fullPhone ? { fullPhone } : {}),
           externalId,
           expiresAt,
-          notes: `Ativado via José (${months}m / ${screens} tela(s))`,
+          notes: `Ativado via Sérgio (${months}m / ${screens} tela(s))`,
           optInMessages: true,
           sendWelcomeMessage: true,
         }),
@@ -1119,7 +1075,7 @@ async function syncClientToNotifique(reseller, lead, months, screens) {
         editar_nota: true,
         informacoes: {
           vencimento: vencimentoBr,
-          nota: `Ativado via José (${months}m / ${screens} tela(s))`,
+          nota: `Ativado via Sérgio (${months}m / ${screens} tela(s))`,
         },
         sincronizar: true,
       }),
@@ -1242,7 +1198,7 @@ app.post('/api/reseller/watch-hub', auth, async (req, res) => {
 
 app.get('/api/reseller/hd-player-host', auth, async (req, res) => {
   try {
-    const r = await pool.query('SELECT id, hd_player_host FROM resellers WHERE id = $1', [req.user.id]);
+    const r = await pool.query('SELECT id, hd_player_host, sigma_base_url, custom_apps FROM resellers WHERE id = $1', [req.user.id]);
     const row = r.rows[0] || {};
     res.json({
       hd_player_host: row.hd_player_host || '',
@@ -1451,9 +1407,34 @@ app.post('/api/reseller/support-whatsapp', auth, async (req, res) => {
   }
 });
 
+function getResellerAlertsPhone(reseller) {
+  const raw = String(reseller?.alerts_whatsapp || reseller?.support_whatsapp || '').replace(/\D/g, '');
+  if (raw.length < 10) return '';
+  return raw.length <= 11 ? `55${raw}` : raw;
+}
+
+app.get('/api/reseller/alerts-whatsapp', auth, async (req, res) => {
+  try {
+    const r = await pool.query('SELECT alerts_whatsapp FROM resellers WHERE id = $1', [req.user.id]);
+    res.json({ alerts_whatsapp: r.rows[0]?.alerts_whatsapp || '' });
+  } catch {
+    res.status(500).json({ error: 'Erro ao carregar WhatsApp de avisos importantes' });
+  }
+});
+
+app.post('/api/reseller/alerts-whatsapp', auth, async (req, res) => {
+  const cleanPhone = String(req.body?.alerts_whatsapp || '').replace(/\D/g, '');
+  try {
+    await pool.query('UPDATE resellers SET alerts_whatsapp = $1 WHERE id = $2', [cleanPhone, req.user.id]);
+    res.json({ success: true, alerts_whatsapp: cleanPhone });
+  } catch {
+    res.status(500).json({ error: 'Erro ao salvar WhatsApp de avisos importantes' });
+  }
+});
+
 app.get('/api/reseller/apps', auth, async (req, res) => {
   try {
-    const r = await pool.query('SELECT custom_apps, maxplayer_token FROM resellers WHERE id = $1', [req.user.id]);
+    const r = await pool.query('SELECT custom_apps, maxplayer_token, sigma_base_url, hd_player_host FROM resellers WHERE id = $1', [req.user.id]);
     res.json({ apps: getResellerApps(r.rows[0], false) });
   } catch {
     res.status(500).json({ error: 'Erro ao carregar aplicativos' });
@@ -1714,7 +1695,7 @@ app.post('/api/followup/recovery', auth, async (req, res) => {
     const reseller = resellerRes.rows[0];
     if (!reseller) return res.status(404).json({ error: 'Revendedor não encontrado.' });
     if (!canUseBot(reseller)) {
-      return res.status(400).json({ error: 'Saldo insuficiente na Carteira José para iniciar disparos.' });
+      return res.status(400).json({ error: 'Saldo insuficiente na Carteira Sérgio para iniciar disparos.' });
     }
 
     const instanceName = instRes.rows[0]?.instance_name || `sigma_${String(resellerId).slice(0, 8)}`;
@@ -1935,7 +1916,7 @@ app.get('/api/whatsapp/status', auth, async (req, res) => {
 });
 
 // ==========================================
-// 4. RECARGA DA CARTEIRA DO JOSÉ (BLINDADA CONTRA DUPLICIDADE DE SALDO)
+// 4. RECARGA DA CARTEIRA (BLINDADA CONTRA DUPLICIDADE DE SALDO)
 // ==========================================
 const inFlightWalletPayments = new Set();
 
@@ -1945,7 +1926,7 @@ app.post('/api/wallet/recharge', auth, async (req, res) => {
   if (!MP_ACCESS_TOKEN) return res.status(500).json({ error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado.' });
 
   try {
-        const rawEmail = String(req.user.email || '').trim().toLowerCase();
+    const rawEmail = String(req.user.email || '').trim().toLowerCase();
     const normalizedEmail = rawEmail.replace(/\.(jose|sergio)$/i, '.com');
     const payerEmail = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(normalizedEmail)
       ? normalizedEmail
@@ -1960,7 +1941,7 @@ app.post('/api/wallet/recharge', auth, async (req, res) => {
       },
       body: JSON.stringify({
         transaction_amount: Number(amount),
-        description: `Recarga Carteira José - ${payerEmail}`,
+        description: `Recarga Carteira Sérgio - ${payerEmail}`,
         payment_method_id: 'pix',
         payer: { email: payerEmail },
         external_reference: req.user.id,
@@ -2019,7 +2000,6 @@ async function processWalletRecharge(paymentId) {
       const resellerId = payment.external_reference;
       const amount = Number(payment.transaction_amount);
 
-      // Trava atômica no banco: SÓ credita se esta execução for a que inseriu o registro
       const lockRes = await pool.query(
         'INSERT INTO processed_payments (payment_id, reseller_id) VALUES ($1, $2) ON CONFLICT (payment_id) DO NOTHING RETURNING payment_id',
         [`wallet_${cleanId}`, resellerId]
@@ -2076,7 +2056,6 @@ app.post('/api/wallet/confirm/:paymentId', auth, async (req, res) => {
   }
 });
 
-// Extrato da Carteira: quanto colocou, quanto gastou (José + infra) e movimentações
 app.get('/api/wallet/summary', auth, async (req, res) => {
   try {
     const rawPeriod = String(req.query.period || '30d').toLowerCase().trim();
@@ -2103,7 +2082,7 @@ app.get('/api/wallet/summary', auth, async (req, res) => {
 
     const [resellerRes, periodRes, allTimeRes, txRes] = await Promise.all([
       pool.query(
-        'SELECT wallet_balance, natv_api_key, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
+        'SELECT wallet_balance, natv_api_key, gestor_token, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
         [req.user.id]
       ),
       pool.query(
@@ -2179,7 +2158,7 @@ app.get('/api/wallet/summary', auth, async (req, res) => {
 });
 
 // ==========================================
-// 4.5 INTEGRAÇÃO NATIVA NOTIFIQUE (OPÇÃO B: TESTE + RENOVAÇÃO 1 CRÉDITO POR TELA)
+// 4.5 INTEGRAÇÃO NATIVA NOTIFIQUE
 // ==========================================
 function isNotifiqueReseller(reseller) {
   return (
@@ -2338,7 +2317,6 @@ async function createTestViaNotifique(reseller, lead) {
 
       lastError = data?.message || data?.erro || `Status ${res.status}`;
 
-      // Se deu 502/504, espera 3s e checa se o Notifique chegou a criar o teste antes de tentar de novo
       if (res.status === 502 || res.status === 504) {
         console.warn(`⚠️ [NOTIFIQUE TESTE] Timeout (${res.status}). Verificando se o teste foi criado para ${whats}...`);
         await new Promise((r) => setTimeout(r, 3000));
@@ -2514,7 +2492,7 @@ async function activateViaNotifique(reseller, lead, months, screens, valorPago) 
 }
 
 // ==========================================
-// 5. WEBHOOK DE VENDA DE PLANOS (ENVIO GARANTIDO + 2 TELAS + NOTIFIQUE OPÇÃO B)
+// 5. WEBHOOK DE VENDA DE PLANOS
 // ==========================================
 const inFlightResellerPayments = new Set();
 
@@ -2544,7 +2522,6 @@ async function resolveSalesInstanceName(resellerId, leadInstanceName) {
   return instRes.rows[0]?.instance_name || `sigma_${String(resellerId).slice(0, 8)}`;
 }
 
-// Ativa/renova plano no Sigma via POST /customers/{customer}/renew (converte teste em pago e aplica telas)
 async function activateSigmaPlanWithScreens(reseller, lead, months, screens) {
   const cleanMonths = Number(months) || 1;
   const cleanScreens = Math.max(1, Number(screens) || 1);
@@ -2702,6 +2679,7 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
     const amountPaid = formatBRL(payment.transaction_amount);
     const instanceName = await resolveSalesInstanceName(reseller.id, lead.instance_name);
     const supportDigits = String(reseller.support_whatsapp || '').replace(/\D/g, '');
+    const alertsNumber = getResellerAlertsPhone(reseller);
 
     let natvActivated = false;
     let activatedViaNotifique = false;
@@ -2721,7 +2699,7 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
         activatedViaNotifique = true;
         multiScreenConfirmed = true;
       } else {
-        console.warn(`⚠️ [PÓS-VENDA NOTIFIQUE] Falhou (${ntAct.error}). Ativando direto na NATV como plano B...`);
+        console.warn(`⚠️ [PÓS-VENDA NOTIFIQUE] Falhou (${ntAct.error}). Ativando direto no Sigma como plano B...`);
       }
     }
 
@@ -2819,8 +2797,7 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
         console.error('⚠️ [PÓS-VENDA BOAS-VINDAS]:', welcomeErr.message);
       }
 
-      if (supportDigits.length >= 8) {
-        const supportNumber = supportDigits.length <= 11 ? `55${supportDigits}` : supportDigits;
+      if (alertsNumber) {
         const clientPhone = String(lead.phone || '').replace(/@.*$/, '');
 
         const multiScreenWarn =
@@ -2844,7 +2821,7 @@ async function processResellerPlanPayment(resellerId, rawPaymentId) {
           multiScreenWarn +
           `\n\n${statusLine}`;
 
-        await sendWhatsAppReliable(instanceName, supportNumber, saleAlert, 'ALERTA VENDA REVENDA');
+        await sendWhatsAppReliable(instanceName, alertsNumber, saleAlert, 'ALERTA VENDA REVENDA');
       }
     }
 
@@ -2910,9 +2887,8 @@ app.post('/api/webhooks/mp-reseller/:resellerId', async (req, res) => {
 
   await processResellerPlanPayment(resellerId, rawPaymentId);
 });
-
 // ==========================================
-// 6. MOTOR DO JOSÉ (VENDAS CONTÍNUAS + SUPORTE + ÁUDIO + VISÃO + E-MAIL OBRIGATÓRIO + CATÁLOGO NATV)
+// 6. MOTOR DO SÉRGIO (VENDAS CONTÍNUAS + SUPORTE + ÁUDIO + VISÃO + E-MAIL OBRIGATÓRIO + CATÁLOGO)
 // ==========================================
 const APP_LOGOS = {
   'ZUXO PLAYER': `${BASE_URL}/logos/zuxo-player.png`,
@@ -2923,9 +2899,9 @@ const APP_LOGOS = {
   'SLIM IBO': `${BASE_URL}/logos/slim-ibo.png`,
   'SLIM XC LIGHT': `${BASE_URL}/logos/slim-xc-light.png`,
   'CLOUDDY': `${BASE_URL}/logos/clouddy.png`,
+  'BLACK PRO': `${BASE_URL}/logos/black-pro.png`,
 };
 
-// Vídeos tutoriais na pasta /videos da VPS (só envia se o .mp4 existir no disco)
 const APP_VIDEOS = {
   'ZUXO PLAYER': 'zuxo-player.mp4',
   'MEDIA STATION X': 'media-station-x.mp4',
@@ -2935,6 +2911,8 @@ const APP_VIDEOS = {
   'SLIM IBO': 'slim-ibo.mp4',
   'SLIM XC LIGHT': 'slim-xc-light.mp4',
   'CLOUDDY': 'clouddy.mp4',
+  'SINTONIA': 'sintonia.mp4',
+  'BLACK PRO': 'black-pro.mp4',
 };
 
 function isValidEmail(email) {
@@ -2951,7 +2929,6 @@ function extractEmailFromText(text) {
   return isValidEmail(candidate) ? candidate : null;
 }
 
-// Detecta quando o cliente após o teste diz que vai pensar ou responder depois
 function isThinkingOrDeferringMessage(text) {
   const clean = String(text || '')
     .toLowerCase()
@@ -3089,9 +3066,6 @@ function buildSalesPrompt(reseller) {
   const serverHost =
     getResellerHdPlayerHost(reseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
 
-  // ==========================================================
-  // BLOCO 100% ISOLADO POR PAINEL (ZERO MISTURA ENTRE LIFE E SLIM)
-  // ==========================================================
   const panelBlock = isLife
     ? `IDENTIDADE DO SERVIDOR ATUAL: PAINEL LIFE (TESTE DE ${trialLabel})
 - PROIBIÇÃO ABSOLUTA: NUNCA mencione, recomende ou use nada de outro painel (PROIBIDO citar Zuxo Player, Slim Smart, Slim Ibo, Slim XC Light, PlusTV, msx-view.com, slim.webplayer.top ou códigos 8659974 / 3718531 / 5897858).
@@ -3368,7 +3342,6 @@ PLANOS PARA RENOVAÇÃO / UPGRADE (sempre informe \`screens\` correto ao chamar 
 - 4 telas: Mensal R$ ${formatBRL(prices[4][1])}`;
 }
 
-// Registro de envios do bot (evita que o eco da Evolution pause a IA)
 const botSentIds = new Set();
 const botSendingWindow = new Map();
 const botInstanceWindow = new Map();
@@ -3912,12 +3885,13 @@ async function checkAndAlertLowCredits(resellerId, currentCredits) {
     }
 
     const r = await pool.query(
-      `SELECT id, name, bot_name, support_whatsapp, low_credits_alerted_at
+      `SELECT id, name, bot_name, support_whatsapp, alerts_whatsapp, low_credits_alerted_at
        FROM resellers WHERE id = $1`,
       [resellerId]
     );
     const reseller = r.rows[0];
-    if (!reseller?.support_whatsapp) return;
+    const targetNumber = getResellerAlertsPhone(reseller);
+    if (!targetNumber) return;
 
     if (reseller.low_credits_alerted_at) {
       const hoursSince = (Date.now() - new Date(reseller.low_credits_alerted_at).getTime()) / 3600000;
@@ -3934,23 +3908,72 @@ async function checkAndAlertLowCredits(resellerId, currentCredits) {
     const instanceName = instRes.rows[0]?.instance_name;
     if (!instanceName) return;
 
-    const digits = String(reseller.support_whatsapp).replace(/\D/g, '');
-    if (digits.length < 10) return;
-    const supportNumber = digits.length <= 11 ? `55${digits}` : digits;
     const botLabel = reseller.bot_name || DEFAULT_BOT_NAME;
-
     const alertText =
       `⚠️ *Atenção: Créditos Sigma Acabando!*\n\n` +
       `Seu painel Sigma está com apenas *${credits} crédito(s)*.\n\n` +
       `Recarregue seus créditos para o *${botLabel}* não ficar sem gerar testes e ativações para seus clientes! 🔋`;
 
-    const sent = await sendWhatsAppText(instanceName, supportNumber, alertText);
+    const sent = await sendWhatsAppText(instanceName, targetNumber, alertText);
     if (sent.ok) {
       await pool.query('UPDATE resellers SET low_credits_alerted_at = NOW() WHERE id = $1', [resellerId]);
-      console.log(`⚠️ [ALERTA 3 CRÉDITOS] Enviado para ${supportNumber} (saldo: ${credits})`);
+      console.log(`⚠️ [ALERTA 3 CRÉDITOS] Enviado para ${targetNumber} (saldo: ${credits})`);
     }
   } catch (err) {
     console.error('❌ [ERRO ALERTA 3 CRÉDITOS]:', err.message);
+  }
+}
+
+async function checkAndAlertLowWallet(resellerId) {
+  try {
+    const r = await pool.query(
+      `SELECT id, bot_name, wallet_balance, support_whatsapp, alerts_whatsapp, low_wallet_alerted_at, natv_api_key, gestor_token
+       FROM resellers WHERE id = $1`,
+      [resellerId]
+    );
+    const reseller = r.rows[0];
+    if (!reseller || isVipReseller(reseller)) return;
+
+    const balance = Number(reseller.wallet_balance || 0);
+    if (balance > 5) {
+      await pool.query(
+        'UPDATE resellers SET low_wallet_alerted_at = NULL WHERE id = $1 AND low_wallet_alerted_at IS NOT NULL',
+        [resellerId]
+      );
+      return;
+    }
+
+    if (reseller.low_wallet_alerted_at) {
+      const hoursSince = (Date.now() - new Date(reseller.low_wallet_alerted_at).getTime()) / 3600000;
+      if (hoursSince < 12) return;
+    }
+
+    const targetNumber = getResellerAlertsPhone(reseller);
+    if (!targetNumber) return;
+
+    const instRes = await pool.query(
+      `SELECT instance_name FROM whatsapp_instances
+       WHERE reseller_id = $1
+       ORDER BY CASE WHEN COALESCE(bot_type, 'sales') = 'sales' THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`,
+      [resellerId]
+    );
+    const instanceName = instRes.rows[0]?.instance_name;
+    if (!instanceName) return;
+
+    const botLabel = reseller.bot_name || DEFAULT_BOT_NAME;
+    const alertText =
+      `⚠️ *Atenção: Saldo da Carteira ${botLabel} Baixo!*\n\n` +
+      `Seu saldo atual é de *R$ ${formatBRL(balance)}*.\n\n` +
+      `Faça uma recarga Pix no painel para o *${botLabel}* não pausar os atendimentos automáticos! 💳`;
+
+    const sent = await sendWhatsAppText(instanceName, targetNumber, alertText);
+    if (sent.ok) {
+      await pool.query('UPDATE resellers SET low_wallet_alerted_at = NOW() WHERE id = $1', [resellerId]);
+      console.log(`💳 [ALERTA CARTEIRA BAIXA] Enviado para ${targetNumber} (saldo: R$ ${formatBRL(balance)})`);
+    }
+  } catch (err) {
+    console.error('❌ [ERRO ALERTA CARTEIRA]:', err.message);
   }
 }
 
@@ -3964,6 +3987,7 @@ async function debitWallet(resellerId, amount, category, description) {
      VALUES ($1, 'debit', $2, $3, $4)`,
     [resellerId, category, amount, description]
   );
+  checkAndAlertLowWallet(resellerId).catch(() => {});
 }
 
 function unwrapMessageContainer(dataObj) {
@@ -4202,9 +4226,6 @@ async function getEvolutionMediaBase64(instanceName, dataObj, key) {
   return null;
 }
 
-// ==========================================
-// MOTOR DE FAILOVER MULTI-MODELO GEMINI (BLINDADO PARA GEMINI 2.5)
-// ==========================================
 const CUSTOM_GEMINI_MODELS = (process.env.GEMINI_MODELS || '')
   .split(',')
   .map((m) => m.trim())
@@ -4476,9 +4497,6 @@ async function callGeminiWithFallback(apiKey, messagesPayload, tools, preferredM
   return lastError;
 }
 
-// ==========================================
-// CONSULTA AO CATÁLOGO NATV / XTREAM (CANAIS, FILMES, SÉRIES E NOVIDADES COM CACHE DE 2H)
-// ==========================================
 const natvCatalogCache = new Map();
 
 function normalizeCatalogText(str) {
@@ -4601,7 +4619,6 @@ app.get('/api/novidades', auth, async (req, res) => {
   }
 });
 
-// Helper centralizado para gerar teste REAL de 1h no Sigma/Notifique (POST /customers; exige e-mail válido)
 async function createNatvTestForLead(activeReseller, lead, passedEmail = '', forceNew = false) {
   if (!getSigmaTokenForReseller(activeReseller) && !isNotifiqueReseller(activeReseller)) {
     return { ok: false, error: 'Revendedor sem Token da API Sigma configurado.' };
@@ -4644,7 +4661,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
       reused: true,
       usuario: lead.natv_username,
       senha: lead.natv_password,
-      dominio: lead.natv_domain || process.env.XTREAM_HOST || '',
+      dominio: getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST || '',
     };
   }
 
@@ -4665,7 +4682,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
         package_id: null,
         username: ntTest.username,
         password: ntTest.password || '',
-        domain: ntTest.domain || process.env.XTREAM_HOST || '',
+        domain: getResellerHdPlayerHost(activeReseller) || ntTest.domain || process.env.XTREAM_HOST || '',
       };
     } else {
       const sigma = getSigmaClientForReseller(activeReseller);
@@ -4714,6 +4731,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
       }
 
       const resolvedDomain =
+        getResellerHdPlayerHost(activeReseller) ||
         ctx.dnsByServer[String(customer.server_id || basePayload.server_id)] ||
         extractHostFromUrl(customer.m3u_url || customer.playlist || '') ||
         ctx.defaultDns ||
@@ -4807,7 +4825,7 @@ function formatRealTestMessage(activeReseller, lead, testData) {
   const isLife = isLifeSigmaReseller(activeReseller);
   const u = testData.usuario;
   const p = testData.senha;
-  const d = testData.dominio || getResellerHdPlayerHost(activeReseller) || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
+  const d = getResellerHdPlayerHost(activeReseller) || testData.dominio || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
   const webUrl = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
 
   if (appUpper.includes('ZUXO') || appUpper.includes('MEDIA STATION')) {
@@ -4830,8 +4848,7 @@ function formatRealTestMessage(activeReseller, lead, testData) {
     return (
       `Seu teste está pronto! Basta abrir o *${lead.chosen_app}* e entrar com estes dados:\n\n` +
       `Usuário: ${u}\n` +
-      `Senha: ${p}` +
-      (d ? `\nHost/URL: ${d}` : '')
+      `Senha: ${p}`
     );
   }
   if (appUpper.includes('IPTV SMARTERS') || appUpper.includes('SMARTERS')) {
@@ -5106,7 +5123,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       console.log(`⏳ [TRAVA CLIENTE] Resposta em andamento para ${remoteJid}, ignorando sobreposição.`);
       return;
     }
-        activeLeadLocks.add(leadLockKey);
+    activeLeadLocks.add(leadLockKey);
     acquiredLeadLock = true;
     console.log(
       `2. [MENSAGEM CAPTURADA] De: ${remoteJid}${adInfo.isMetaAd ? ` [META AD: ${adInfo.source}]` : ''} | Instância: ${instance} | Tipo: ${
@@ -5246,24 +5263,23 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         String(lead.stage || '').toUpperCase() === 'TESTE' || Boolean(lead.natv_username);
       const saidWillThinkNow = !isSupportBot && alreadyTested && isThinkingOrDeferringMessage(text);
 
-    if (!isSupportBot && isOptOutMessage(text)) {
-  await pool.query(
-    `UPDATE leads
-     SET needs_human = true,
-         test_ending_alert_sent = true,
-         test_ended_alert_sent = true,
-         followup_step = 99,
-         thinking_followup_sent = true
-     WHERE reseller_id = $1
-       AND (id = $2 OR ($3::text IS NOT NULL AND phone = $3))`,
-    [activeReseller.id, lead.id, nextPhone || lead.phone || null]
-  );
-  lead.needs_human = true;
-  console.log(`🛑 [OPT-OUT] Cliente pediu para parar (${remoteJid}). IA pausada e todos os avisos cancelados.`);
-}
-      
-        
-            if (saidWillThinkNow) {
+      if (!isSupportBot && isOptOutMessage(text)) {
+        await pool.query(
+          `UPDATE leads
+           SET needs_human = true,
+               test_ending_alert_sent = true,
+               test_ended_alert_sent = true,
+               followup_step = 99,
+               thinking_followup_sent = true
+           WHERE reseller_id = $1
+             AND (id = $2 OR ($3::text IS NOT NULL AND phone = $3))`,
+          [activeReseller.id, lead.id, nextPhone || lead.phone || null]
+        );
+        lead.needs_human = true;
+        console.log(`🛑 [OPT-OUT] Cliente pediu para parar (${remoteJid}). IA pausada e todos os avisos cancelados.`);
+      }
+
+      if (saidWillThinkNow) {
         await pool.query(
           `UPDATE leads
            SET last_message = $1,
@@ -5390,7 +5406,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         type: 'function',
         function: {
           name: 'gerar_teste',
-          description: 'Gera um teste grátis de 60 minutos na conta Sigma/Notifique do revendedor (exige e-mail válido do cliente antes de gerar).',
+          description: 'Gera um teste grátis na conta Sigma/Notifique do revendedor (exige e-mail válido do cliente antes de gerar).',
           parameters: {
             type: 'object',
             properties: {
@@ -5498,15 +5514,19 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       },
     ];
 
+    const effectiveDomain =
+      getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST || 'Não informado';
+
     const leadContextNote =
       `[DADOS ATUAIS DO LEAD PARA CONFERÊNCIA]\n` +
+      `- Painel ativo da revenda: ${isLifeSigmaReseller(activeReseller) ? 'LIFE' : 'SLIM'}\n` +
       `- Estágio: ${lead.stage || 'NOVO'}\n` +
       `- E-mail do lead: ${isValidEmail(lead.email) ? lead.email : 'Não informado (OBRIGATÓRIO pedir antes de gerar teste)'}\n` +
       `- App escolhido: ${lead.chosen_app || 'Ainda não escolhido'}\n` +
-      `- Usuário NATV gerado: ${lead.natv_username || 'Nenhum'}\n` +
-      `- Senha NATV gerada: ${lead.natv_password || 'Nenhuma'}\n` +
-      `- Domínio NATV gerado: ${lead.natv_domain || process.env.XTREAM_HOST || 'Não informado'}\n` +
-      `- MAC HD Player salvo: ${lead.hd_player_mac || 'Ainda não informado'}\n` +
+      `- Usuário gerado: ${lead.natv_username || 'Nenhum'}\n` +
+      `- Senha gerada: ${lead.natv_password || 'Nenhuma'}\n` +
+      `- Domínio do servidor: ${effectiveDomain}\n` +
+      `- MAC salvo: ${lead.hd_player_mac || 'Ainda não informado'}\n` +
       `- Código Watch Hub da revenda: ${activeReseller.watch_hub_code || 'Não configurado'}`;
 
     const messagesPayload = [
@@ -5529,7 +5549,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
       const emergencyReply = isSupportBot
         ? 'Oi! Recebi sua mensagem 😊 Só um instante que já estou verificando o seu atendimento por aqui. Pode me informar seu usuário para agilizar?'
         : !lead.natv_username
-          ? 'Olá! Seja muito bem-vindo! 😊 Posso liberar um teste grátis de 1 hora pra você conhecer nossos canais, filmes e séries. Qual é a marca da sua TV ou aparelho?'
+          ? `Olá! Seja muito bem-vindo! 😊 Posso liberar um teste grátis de ${getTrialLabelForReseller(activeReseller)} pra você conhecer nossos canais, filmes e séries. Qual é a marca da sua TV ou aparelho?`
           : 'Oi! Recebi sua mensagem 😊 Só um segundinho que estou verificando aqui pra você, já te respondo!';
       const emergSent = await sendWhatsAppWithFallback(instance, remoteJid, fallbackJid, emergencyReply, key);
       if (emergSent.ok) {
@@ -5578,7 +5598,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               const mpSync = await syncUserToMaxPlayer(activeReseller, lead, {
                 username: lead.natv_username,
                 password: lead.natv_password,
-                domain: lead.natv_domain || process.env.XTREAM_HOST || '',
+                domain: getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST || '',
               });
               if (mpSync.ok) {
                 maxplayerNote = ` IMPORTANTE: O teste existente (${lead.natv_username}) JÁ FOI CADASTRADO na API do MaxPlayer com sucesso.`;
@@ -5658,7 +5678,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         }
 
         if (fnName === 'consultar_catalogo_natv') {
-          const host = lead.natv_domain || process.env.XTREAM_HOST || getResellerHdPlayerHost(activeReseller);
+          const host = getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST;
           const result = await searchNatvCatalog(
             host,
             lead.natv_username,
@@ -5670,13 +5690,13 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             toolResult = JSON.stringify({
               ok: false,
               erro: result.error,
-              instrucao: 'Informe com educação que pode liberar um teste grátis de 1 hora para ele conferir direto na tela e pergunte a marca da TV.',
+              instrucao: 'Informe com educação que pode liberar um teste grátis para ele conferir direto na tela e pergunte a marca da TV.',
             });
           } else if (result.encontrados > 0) {
             toolResult = JSON.stringify({
               ok: true,
               resultados: result.resultados,
-              instrucao: 'Confirme ao cliente que TEMOS sim no catálogo, informe o nome exato como está cadastrado (e se é Canal ao Vivo, Filme ou Série) para ele pesquisar na lupa do app — e se ele ainda não testou, já puxe para liberar o teste grátis de 1 hora.',
+              instrucao: 'Confirme ao cliente que TEMOS sim no catálogo, informe o nome exato como está cadastrado (e se é Canal ao Vivo, Filme ou Série) para ele pesquisar na lupa do app — e se ele ainda não testou, já puxe para liberar o teste grátis.',
             });
           } else {
             toolResult = JSON.stringify({
@@ -5726,7 +5746,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
                 const username = String(c.login || c.usuario || c.username || busca || '').trim();
                 const password = String(c.senha || c.password || '').trim() || null;
                 const rawDom = String(c.dominio || c.dns || c.host || c.url || '').trim();
-                const domain = extractHostFromUrl(rawDom) || lead.natv_domain || process.env.XTREAM_HOST || null;
+                const domain = getResellerHdPlayerHost(activeReseller) || extractHostFromUrl(rawDom) || lead.natv_domain || process.env.XTREAM_HOST || null;
                 const rawExp = c.vencimento || c.data_vencimento || c.expires_at || c.exp_date || '';
                 const expMs = parseNotifiqueDateMs(rawExp);
                 const rawStatus = String(c.status || c.situacao || '').trim().toUpperCase();
@@ -5783,7 +5803,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               if (!found) {
                 toolResult = JSON.stringify({ encontrado: false, mensagem: 'Usuário não encontrado no painel Sigma.' });
               } else {
-                const domain = extractHostFromUrl(found.m3u_url || found.playlist || '') || lead.natv_domain || process.env.XTREAM_HOST || null;
+                const domain = getResellerHdPlayerHost(activeReseller) || extractHostFromUrl(found.m3u_url || found.playlist || '') || lead.natv_domain || process.env.XTREAM_HOST || null;
                 lead.sigma_customer_id = found.id;
                 lead.sigma_server_id = found.server_id || lead.sigma_server_id;
                 lead.natv_username = found.username;
@@ -5967,7 +5987,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             Boolean(lead.natv_username && lead.natv_password) &&
             Number.isFinite(ageMin) &&
             ageMin >= 0 &&
-                        ageMin < getTrialHoursForReseller(activeReseller) * 60;
+            ageMin < getTrialHoursForReseller(activeReseller) * 60;
 
           if (!testStillValid) {
             if (!isValidEmail(contactEmail)) {
@@ -5993,25 +6013,25 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               [lead.id, waitClouddyMsg]
             ).catch(() => {});
 
-            const host = lead.natv_domain || getResellerHdPlayerHost(activeReseller);
-console.log(`☁️ [CLOUDDY] Iniciando | Painel: ${isLifeSigmaReseller(activeReseller) ? 'LIFE' : 'SLIM'} | Host: ${host} | User: ${lead.natv_username}`);
-const clouddyRes = await addPlaylistToClouddy({
-  email: contactEmail,
-  playlistName: activeReseller.bot_name || 'TV Online',
-  m3uUrl: host,
-  xtreamUser: lead.natv_username,
-  xtreamPass: lead.natv_password,
-});
-if (!clouddyRes.ok) {
-  console.error(`❌ [CLOUDDY FALHOU] User: ${lead.natv_username} | Host: ${host} | Erro:`, clouddyRes.error);
-}
+            const host = getResellerHdPlayerHost(activeReseller) || lead.natv_domain;
+            console.log(`☁️ [CLOUDDY] Iniciando | Painel: ${isLifeSigmaReseller(activeReseller) ? 'LIFE' : 'SLIM'} | Host: ${host} | User: ${lead.natv_username}`);
+            const clouddyRes = await addPlaylistToClouddy({
+              email: contactEmail,
+              playlistName: activeReseller.bot_name || 'TV Online',
+              m3uUrl: host,
+              xtreamUser: lead.natv_username,
+              xtreamPass: lead.natv_password,
+            });
+            if (!clouddyRes.ok) {
+              console.error(`❌ [CLOUDDY FALHOU] User: ${lead.natv_username} | Host: ${host} | Erro:`, clouddyRes.error);
+            }
 
             if (clouddyRes.ok) {
               toolResult = JSON.stringify({
                 ok: true,
                 clouddy_email: clouddyRes.clouddyEmail || clouddyRes.email,
                 clouddy_password: clouddyRes.clouddyPassword || clouddyRes.password,
-                                instrucao: 'Envie exatamente este clouddy_email e clouddy_password para o cliente digitar no app Clouddy da TV e entrar, SEM colocar asteriscos em volta do e-mail ou senha. Inclua obrigatoriamente o aviso de que o aplicativo Clouddy tem um custo adicional anual de R$ 22,00 para ativar a licença do app. NÃO chame chamar_humano.',
+                instrucao: 'Envie exatamente este clouddy_email e clouddy_password para o cliente digitar no app Clouddy da TV e entrar, SEM colocar asteriscos em volta do e-mail ou senha. Inclua obrigatoriamente o aviso de que o aplicativo Clouddy tem um custo adicional anual de R$ 22,00 para ativar a licença do app. NÃO chame chamar_humano.',
               });
             } else {
               toolResult = JSON.stringify({
@@ -6073,7 +6093,7 @@ if (!clouddyRes.ok) {
           }
           toolResult = isSupportBot
             ? 'Atendimento transferido para humano e IA pausada no Suporte.'
-            : 'Suporte humano notificado no WhatsApp para ajudar, mas você (José Vendas) continua atendendo normalmente na conversa.';
+            : 'Suporte humano notificado no WhatsApp para ajudar, mas você (Sérgio Vendas) continua atendendo normalmente na conversa.';
         }
 
         messagesPayload.push({ role: 'tool', tool_call_id: toolCall.id, content: toolResult });
@@ -6100,7 +6120,7 @@ if (!clouddyRes.ok) {
       replyText = isSupportBot
         ? 'Oi! Recebi sua mensagem 😊 Pode me informar o seu usuário ou o que está acontecendo na tela pra eu te ajudar agora?'
         : !lead.natv_username
-          ? 'Olá! Seja muito bem-vindo! 😊 Posso liberar um teste grátis de 1 hora pra você conhecer nossos canais, filmes e séries. Qual é a marca da sua TV ou aparelho?'
+          ? `Olá! Seja muito bem-vindo! 😊 Posso liberar um teste grátis de ${getTrialLabelForReseller(activeReseller)} pra você conhecer nossos canais, filmes e séries. Qual é a marca da sua TV ou aparelho?`
           : 'Oi! Recebi sua mensagem por aqui 😊 Me diz como posso te ajudar agora!';
     }
 
@@ -6111,7 +6131,7 @@ if (!clouddyRes.ok) {
 
       if (looksLikeFakeCreds) {
         if (!isValidEmail(lead.email)) {
-          replyText = 'Antes de eu liberar o seu teste grátis de 1 hora, me informa por favor o seu melhor e-mail? 😊';
+          replyText = `Antes de eu liberar o seu teste grátis de ${getTrialLabelForReseller(activeReseller)}, me informa por favor o seu melhor e-mail? 😊`;
         } else {
           let realData = null;
           if (lead.natv_username && lead.natv_password) {
@@ -6119,7 +6139,7 @@ if (!clouddyRes.ok) {
               ok: true,
               usuario: lead.natv_username,
               senha: lead.natv_password,
-              dominio: lead.natv_domain || process.env.XTREAM_HOST || '',
+              dominio: getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST || '',
             };
           } else {
             realData = await createNatvTestForLead(activeReseller, lead, lead.email);
@@ -6146,12 +6166,11 @@ if (!clouddyRes.ok) {
         processedMessages.delete(msgId);
       }
     }
-   } finally {
+  } finally {
     inFlightMessages.delete(msgId);
     if (acquiredLeadLock) activeLeadLocks.delete(`${instance}:${remoteJid}`);
   }
-  }
-
+}
 // ============================================================================
 // DECODIFICADOR PROTOBUF NATIVO PARA messages.edited (PeerDataOperation / PlaceholderResend)
 // ============================================================================
@@ -7089,8 +7108,7 @@ app.get('/api/sigma/clients', auth, handleListSigmaClients);
 
 async function initFollowupColumns() {
   try {
-    
-          await pool.query(`CREATE EXTENSION IF NOT EXISTS pgcrypto;`);
+    await pool.query(`CREATE EXTENSION IF NOT EXISTS pgcrypto;`);
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS resellers (
@@ -7157,15 +7175,13 @@ async function initFollowupColumns() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
-           CREATE TABLE IF NOT EXISTS processed_webhook_messages (
+      CREATE TABLE IF NOT EXISTS processed_webhook_messages (
         msg_id TEXT PRIMARY KEY,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
 
     await pool.query(`
-      
-    
       ALTER TABLE leads
       ADD COLUMN IF NOT EXISTS email TEXT,
       ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0,
@@ -7212,6 +7228,8 @@ async function initFollowupColumns() {
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_url TEXT;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS maxplayer_token TEXT;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS support_whatsapp TEXT;`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS alerts_whatsapp TEXT;`);
+    await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS low_wallet_alerted_at TIMESTAMPTZ;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS custom_apps JSONB;`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS bot_name TEXT DEFAULT 'Sérgio';`);
     await pool.query(`ALTER TABLE resellers ADD COLUMN IF NOT EXISTS sigma_server_id TEXT;`);
@@ -7350,7 +7368,7 @@ setTimeout(runAutoArchiveOldLeads, 10000);
 setInterval(runAutoArchiveOldLeads, 60 * 60 * 1000);
 
 // ==========================================
-// 9. ROBÔ DE FOLLOW-UP AUTOMÁTICO DE VENDAS + AVISOS DE TESTE (15 MIN, 45 MIN E 60 MIN)
+// 9. ROBÔ DE FOLLOW-UP AUTOMÁTICO DE VENDAS + AVISOS DE TESTE
 // ==========================================
 function isWithinBrazilBusinessHours() {
   const hourStr = new Intl.DateTimeFormat('en-GB', {
@@ -7567,6 +7585,7 @@ async function runSalesFollowup() {
       const instanceName = instRes.rows[0]?.instance_name;
       if (!instanceName) continue;
 
+      const trialLabel = getTrialLabelForReseller(reseller);
       const mensalEffective = getEffectivePlanPrice(reseller, 1, 1);
       const mensalNormal = getResellerPrices(reseller)[1][1];
       const precoTexto =
@@ -7701,9 +7720,9 @@ async function runSalesFollowup() {
           `Último toque por aqui 😉 Se decidir ativar hoje o plano mensal por ${precoTexto}, é só me responder que libero em 1 minutinho!`,
         ];
         const notTestedMsgs = [
-          `Oi! Vi que conversamos por aqui, mas você ainda não chegou a experimentar o teste grátis de 1 hora 📺 Quer testar agora?`,
-          `Opa! Seu teste grátis de 1 hora continua liberado aqui 😉 Me diz qual a marca da sua TV que te ajudo a colocar rapidinho!`,
-          `Passando só pra lembrar que você pode testar nossos canais, filmes e séries grátis por 1 hora (planos a partir de ${precoTexto}). Bora testar?`,
+          `Oi! Vi que conversamos por aqui, mas você ainda não chegou a experimentar o teste grátis de ${trialLabel} 📺 Quer testar agora?`,
+          `Opa! Seu teste grátis de ${trialLabel} continua liberado aqui 😉 Me diz qual a marca da sua TV que te ajudo a colocar rapidinho!`,
+          `Passando só pra lembrar que você pode testar nossos canais, filmes e séries grátis por ${trialLabel} (planos a partir de ${precoTexto}). Bora testar?`,
         ];
 
         const textMsg = isTestedLead ? testedMsgs[step] || testedMsgs[0] : notTestedMsgs[step] || notTestedMsgs[0];
@@ -7753,7 +7772,7 @@ async function runSalesFollowup() {
 setInterval(runSalesFollowup, 10 * 60 * 1000);
 
 // ==========================================
-// 10. GESTOR JOSÉ (CLIENTES, IMPORTAÇÃO INOVE/NOTIFIQUE, COBRANÇAS EXCLUSIVAS E RENOVAÇÃO)
+// 10. GESTOR (CLIENTES, IMPORTAÇÃO INOVE/NOTIFIQUE, COBRANÇAS EXCLUSIVAS E RENOVAÇÃO)
 // ==========================================
 async function initGestorTables() {
   try {
@@ -8271,7 +8290,7 @@ app.get('/api/gestor/settings', auth, async (req, res) => {
       settings: getResellerGestorSettings(r.rows[0]),
     });
   } catch {
-    res.status(500).json({ error: 'Erro ao carregar configurações do Gestor José.' });
+    res.status(500).json({ error: 'Erro ao carregar configurações do Gestor.' });
   }
 });
 
@@ -8293,7 +8312,7 @@ app.post('/api/gestor/settings', auth, async (req, res) => {
     ]);
     res.json({ success: true, settings: merged });
   } catch {
-    res.status(500).json({ error: 'Erro ao salvar configurações do Gestor José.' });
+    res.status(500).json({ error: 'Erro ao salvar configurações do Gestor.' });
   }
 });
 
@@ -8440,7 +8459,6 @@ async function runRenewalFollowup() {
 }
 
 setInterval(runRenewalFollowup, 60 * 60 * 1000);
-
 // ==========================================
 // 11. META ADS / CONVERSIONS API (CAPI COM E-MAIL + TELEFONE HASHED)
 // ==========================================
@@ -8570,7 +8588,7 @@ async function handleTestMetaEvent(req, res) {
           event_id: `test_${Date.now()}`,
           action_source: 'chat',
           user_data: {
-            em: [sha256Lower('teste@josebot.com')],
+            em: [sha256Lower('teste@sergiobot.com')],
             ph: [sha256Lower('5551999999999')],
             country: [sha256Lower('br')],
           },
@@ -8648,36 +8666,20 @@ app.get('/api/pix/:id/status', async (req, res) => {
 });
 
 app.get('/pix/:id', (req, res) => {
-
   const entry = pixPagesStore.get(String(req.params.id || ''));
-
   if (!entry) {
-
     return res
-
       .status(404)
-
       .send('<html><body style="font-family:sans-serif;background:#0b0f14;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2>Link Pix expirado</h2><p>Peça um novo link no WhatsApp.</p></div></body></html>');
-
   }
 
-
-
   const safeDesc = String(entry.description).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
   const safeCode = String(entry.qrCode).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
   const qrImg = entry.qrCodeBase64
-
     ? `<img src="data:image/png;base64,${entry.qrCodeBase64}" alt="QR Code Pix" style="width:220px;height:220px;border-radius:12px;background:#fff;padding:10px;margin:14px auto;display:block" />`
-
     : '';
 
-
-
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-
-
   res.send(`<!doctype html>
 <html lang="pt-BR">
 <head>
@@ -8762,7 +8764,7 @@ cleanOldChatUploads();
 setInterval(cleanOldChatUploads, 24 * 60 * 60 * 1000);
 
 // ==========================================
-// 13.5 MONITOR AUTOMÁTICO DO SERVIDOR NATV (AVISA QUEDA E RETORNO)
+// 13.5 MONITOR AUTOMÁTICO DO SERVIDOR (AVISA QUEDA E RETORNO NO WHATSAPP DE AVISOS)
 // ==========================================
 const natvOutageState = {
   isDown: false,
@@ -8773,11 +8775,13 @@ const natvOutageState = {
 async function notifyResellersNatvStatus(isDown, detail = '') {
   try {
     const resellersRes = await pool.query(
-      `SELECT id, bot_name, support_whatsapp
+      `SELECT id, bot_name, support_whatsapp, alerts_whatsapp
        FROM resellers
        WHERE COALESCE(bot_active, true) = true
-         AND support_whatsapp IS NOT NULL
-         AND TRIM(support_whatsapp) <> ''`
+         AND (
+           (alerts_whatsapp IS NOT NULL AND TRIM(alerts_whatsapp) <> '')
+           OR (support_whatsapp IS NOT NULL AND TRIM(support_whatsapp) <> '')
+         )`
     );
 
     const horaBr = new Intl.DateTimeFormat('pt-BR', {
@@ -8787,9 +8791,8 @@ async function notifyResellersNatvStatus(isDown, detail = '') {
     }).format(new Date());
 
     for (const reseller of resellersRes.rows) {
-      const digits = String(reseller.support_whatsapp || '').replace(/\D/g, '');
-      if (digits.length < 10) continue;
-      const supportNumber = digits.length <= 11 ? `55${digits}` : digits;
+      const targetNumber = getResellerAlertsPhone(reseller);
+      if (!targetNumber) continue;
 
       const instRes = await pool.query(
         `SELECT instance_name FROM whatsapp_instances
@@ -8810,7 +8813,7 @@ async function notifyResellersNatvStatus(isDown, detail = '') {
           `A conexão com a API do Sigma voltou ao normal às *${horaBr}*.\n\n` +
           `Os testes e ativações automáticas do *${botLabel}* já estão funcionando normalmente! 🚀`;
 
-      await sendWhatsAppText(instanceName, supportNumber, msg);
+      await sendWhatsAppText(instanceName, targetNumber, msg);
       await new Promise((r) => setTimeout(r, 1500));
     }
   } catch (err) {
@@ -8947,7 +8950,6 @@ app.get('/api/ranking', auth, async (req, res) => {
   }
 });
 
-// Rota secreta para transferir saldo e dados de uma revenda para outra
 app.post('/admin-secreto/transferir', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(req.query.key || req.body?.key || '').trim();
@@ -9027,22 +9029,24 @@ app.post('/admin-secreto/transferir', async (req, res) => {
         `UPDATE resellers
          SET mp_access_token = COALESCE(NULLIF($1, ''), mp_access_token),
              support_whatsapp = COALESCE(NULLIF($2, ''), support_whatsapp),
-             watch_hub_code = COALESCE(NULLIF($3, ''), watch_hub_code),
-             maxplayer_token = COALESCE(NULLIF($4, ''), maxplayer_token),
-             bot_name = COALESCE(NULLIF($5, ''), bot_name),
-             custom_prices = COALESCE($6, custom_prices),
-             promo_prices = COALESCE($7, promo_prices),
-             promo_active = COALESCE($8, promo_active),
-             custom_apps = COALESCE($9, custom_apps),
-             followup_settings = COALESCE($10, followup_settings),
-             gestor_settings = COALESCE($11, gestor_settings),
-             meta_ads_config = COALESCE($12, meta_ads_config),
-             hd_player_host = COALESCE(NULLIF($13, ''), hd_player_host),
-             credit_unit_cost = CASE WHEN $14::numeric > 0 THEN $14::numeric ELSE credit_unit_cost END
-         WHERE id = $15`,
+             alerts_whatsapp = COALESCE(NULLIF($3, ''), alerts_whatsapp),
+             watch_hub_code = COALESCE(NULLIF($4, ''), watch_hub_code),
+             maxplayer_token = COALESCE(NULLIF($5, ''), maxplayer_token),
+             bot_name = COALESCE(NULLIF($6, ''), bot_name),
+             custom_prices = COALESCE($7, custom_prices),
+             promo_prices = COALESCE($8, promo_prices),
+             promo_active = COALESCE($9, promo_active),
+             custom_apps = COALESCE($10, custom_apps),
+             followup_settings = COALESCE($11, followup_settings),
+             gestor_settings = COALESCE($12, gestor_settings),
+             meta_ads_config = COALESCE($13, meta_ads_config),
+             hd_player_host = COALESCE(NULLIF($14, ''), hd_player_host),
+             credit_unit_cost = CASE WHEN $15::numeric > 0 THEN $15::numeric ELSE credit_unit_cost END
+         WHERE id = $16`,
         [
           orig.mp_access_token,
           orig.support_whatsapp,
+          orig.alerts_whatsapp,
           orig.watch_hub_code,
           orig.maxplayer_token,
           orig.bot_name,
@@ -9073,7 +9077,7 @@ app.post('/admin-secreto/transferir', async (req, res) => {
     client.release();
   }
 });
-// Vincular campanha/conjunto Meta existente a um revendedor (/admin-secreto)
+
 app.post('/api/admin/ads/link-campaign', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(
@@ -9150,7 +9154,16 @@ app.post('/admin-secreto/set-panel', async (req, res) => {
     'UPDATE resellers SET hd_player_host = $1, sigma_base_url = $2 WHERE id = $3',
     [host, sigmaUrl, reseller_id]
   );
-  res.json({ ok: true, message: `Painel travado em ${panel}!` });
+
+  const updatedLeads = await pool.query(
+    'UPDATE leads SET natv_domain = $1 WHERE reseller_id = $2',
+    [host, reseller_id]
+  );
+
+  res.json({
+    ok: true,
+    message: `Painel travado em ${panel}! (${updatedLeads.rowCount} leads antigos atualizados para ${host})`,
+  });
 });
 
 app.get('/admin-secreto', async (req, res) => {
@@ -9190,6 +9203,7 @@ app.get('/admin-secreto', async (req, res) => {
         COALESCE(r.natv_credits, 0) AS natv_credits,
         COALESCE(r.bot_active, true) AS bot_active,
         r.natv_api_key, r.gestor_provider, r.gestor_token,
+        r.hd_player_host, r.sigma_base_url, r.custom_apps,
         r.trial_expires_at,
         r.trial_used,
         COALESCE(s.sales, 0) AS sales_30d,
@@ -9210,11 +9224,15 @@ app.get('/admin-secreto', async (req, res) => {
     const listHtml = rows
       .map((r) => {
         const vip = isVipReseller(r);
+        const isLife = isLifeSigmaReseller(r);
         const badge = vip
           ? '<span class="badge vip">VIP</span>'
           : Number(r.wallet_balance) > 0
             ? '<span class="badge ok">COM SALDO</span>'
             : '<span class="badge off">SEM SALDO</span>';
+        const panelBadge = isLife
+          ? '<span class="badge" style="background:#7c3aed;color:#fff">LIFE</span>'
+          : '<span class="badge" style="background:#0284c7;color:#fff">SLIM</span>';
 
         const safeName = String(r.name || 'Sem nome').replace(/</g, '&lt;');
         const safeEmail = String(r.email || '').replace(/</g, '&lt;');
@@ -9222,20 +9240,23 @@ app.get('/admin-secreto', async (req, res) => {
         return `
           <div class="row">
             <div class="row-top">
-              <div>
-                <div class="name">${safeName} ${badge}</div>
-                <div class="email">${safeEmail}</<div style="display:flex;gap:8px;margin-top:10px">
-  <button onclick="setPanel('${r.id}','LIFE')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#7c3aed;color:#fff;font-weight:700;cursor:pointer">Travar LIFE</button>
-  <button onclick="setPanel('${r.id}','SLIM')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:700;cursor:pointer">Travar SLIM</button>
+              <div style="flex:1">
+                <div class="name">${safeName} ${badge} ${panelBadge}</div>
+                <div class="email">${safeEmail}</div>
+                <div style="display:flex;gap:8px;margin-top:10px">
+                  <button onclick="setPanel('${r.id}','LIFE')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#7c3aed;color:#fff;font-weight:700;cursor:pointer">Travar LIFE</button>
+                  <button onclick="setPanel('${r.id}','SLIM')" style="flex:1;padding:8px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:700;cursor:pointer">Travar SLIM</button>
+                </div>
               </div>
               <div class="wallet">R$ ${formatBRL(r.wallet_balance)}</div>
             </div>
             <div class="meta">
-              <span>Créditos NATV: <b>${Number(r.natv_credits || 0)}</b></span>
+              <span>Host: <b>${r.hd_player_host || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat')}</b></span>
+              <span>Créditos: <b>${Number(r.natv_credits || 0)}</b></span>
               <span>Vendas 30d: <b>${r.sales_30d}</b></span>
               <span>Testes 30d: <b>${r.tests_30d}</b></span>
               <span>WhatsApp: <b>${r.wa_instances > 0 ? '✅' : '❌'}</b></span>
-              <span>API (${r.gestor_provider || 'natv'}): <b>${r.gestor_token || r.natv_api_key || '-'}</b></span>
+              <span>API (${r.gestor_provider || 'sigma'}): <b>${r.gestor_token || r.natv_api_key || '-'}</b></span>
             </div>
           </div>`;
       })
@@ -9339,18 +9360,18 @@ app.get('/admin-secreto', async (req, res) => {
     </div>
 
     <script>
-     async function setPanel(reseller_id, panel) {
-  const r = await fetch('/admin-secreto/set-panel?key=${encodeURIComponent(providedKey)}', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reseller_id, panel })
-  });
-  const d = await r.json();
-  alert(d.message || d.error);
-  if (d.ok) location.reload();
-}
-      
-       async function transferReseller() {
+      async function setPanel(reseller_id, panel) {
+        const r = await fetch('/admin-secreto/set-panel?key=${encodeURIComponent(providedKey)}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reseller_id, panel })
+        });
+        const d = await r.json();
+        alert(d.message || d.error);
+        if (d.ok) location.reload();
+      }
+
+      async function transferReseller() {
         const from_id = document.getElementById('fromReseller').value;
         const to_id = document.getElementById('toReseller').value;
         if (!from_id || !to_id || from_id === to_id) return alert('Selecione duas revendas diferentes.');
@@ -9428,7 +9449,6 @@ app.get('/admin-secreto', async (req, res) => {
     res.status(500).send('Erro ao carregar painel.');
   }
 });
-
 
 // ==========================================
 // 13.7 DRE COMPLETO DA REVENDA
@@ -9544,7 +9564,7 @@ app.get('/api/dre', auth, async (req, res) => {
     }
 
     const resellerRes = await pool.query(
-      'SELECT wallet_balance, credit_unit_cost, custom_prices, natv_api_key, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
+      'SELECT wallet_balance, credit_unit_cost, custom_prices, natv_api_key, gestor_token, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
       [req.user.id]
     );
     const reseller = resellerRes.rows[0] || {};
@@ -9749,8 +9769,8 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
       resellerFilter = 'AND l.reseller_id = $3';
     }
     const { rows } = await pool.query(
-           `SELECT l.id AS lead_id, l.phone, l.name, l.instance_name, l.reseller_id,
-                           r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
+      `SELECT l.id AS lead_id, l.phone, l.name, l.instance_name, l.reseller_id,
+              r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active,
               lm.id AS msg_id, lm.content, lm.created_at
        FROM leads l
        JOIN resellers r ON r.id = l.reseller_id
@@ -9800,7 +9820,7 @@ async function recoverUnansweredLeadsFromDb(onlyResellerId = null) {
         summary.processed++;
       } catch (err) {
         console.error('❌ [RECUPERAÇÃO BANCO] Erro no lead', r.lead_id, err.message);
-             } finally {
+      } finally {
         inFlightMessages.delete(attemptKey);
       }
       await new Promise((res) => setTimeout(res, 2500));
@@ -9825,10 +9845,9 @@ async function runMissedMessagesSweep() {
   missedSweepRunning = true;
 
   try {
-        const instRes = await pool.query(`
+    const instRes = await pool.query(`
       SELECT wi.instance_name, wi.reseller_id,
              r.natv_api_key, r.gestor_token, r.wallet_balance, r.trial_started_at, r.trial_expires_at, r.trial_used, r.bot_active
-     
       FROM whatsapp_instances wi
       JOIN resellers r ON r.id = wi.reseller_id
       WHERE COALESCE(r.bot_active, true) = true
@@ -10045,6 +10064,7 @@ app.post('/api/leads/recover-unanswered', auth, async (req, res) => {
     res.status(500).json({ error: 'Erro ao recuperar leads sem resposta.' });
   }
 });
+
 // ==========================================
 // NOVIDADES (VOD XTREAM + JOGOS DO DIA)
 // ==========================================
@@ -10298,6 +10318,7 @@ app.get('/api/novidades/jogos', auth, async (req, res) => {
     res.status(500).json({ error: 'Erro ao carregar jogos do dia.' });
   }
 });
+
 // ==========================================
 // 14. BLINDAGEM CONTRA CRASH E INICIALIZAÇÃO DO SERVIDOR
 // ==========================================
@@ -10309,26 +10330,16 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ [UNCAUGHT EXCEPTION]:', err);
 });
 
-
 // ============================================================================
-// MÓDULO ADS GERENCIADO (ADS DO JOSÉ / ADS DO SÉRGIO)
-// - Página Ponte (/ir/:resellerId) com Pixel da BM Master
-// - WhatsApp dedicado de vendas (ads_whatsapp)
-// - Integração direta Meta Marketing API (duplica conjunto modelo + liga/pausa)
-// - Cobrança automática na carteira: valor gasto na Meta + 15% (a cada 15 min)
-// - Pausa automática se o saldo atingir a reserva mínima (R$ 10,00)
-//
-// ONDE COLAR: Cole este bloco inteiro no final do server.js,
-// logo ACIMA de: const PORT = process.env.PORT || 3000;
+// MÓDULO ADS GERENCIADO (ADS DO SÉRGIO)
 // ============================================================================
-
 const META_SYSTEM_USER_TOKEN = (process.env.META_SYSTEM_USER_TOKEN || '').trim();
 const META_AD_ACCOUNT_ID = (process.env.META_AD_ACCOUNT_ID || '').trim();
 const META_TEMPLATE_ADSET_ID = (process.env.META_TEMPLATE_ADSET_ID || '').trim();
 const META_TEMPLATE_AD_ID = (process.env.META_TEMPLATE_AD_ID || '').trim();
 const META_MASTER_PIXEL_ID = (process.env.META_MASTER_PIXEL_ID || '').trim();
-const META_ADS_FEE_MULTIPLIER = Number(process.env.META_ADS_FEE_MULTIPLIER || 1.15); // Gasto + 15%
-const META_ADS_MIN_RESERVE = Number(process.env.META_ADS_MIN_RESERVE || 10); // Reserva mínima na carteira (R$)
+const META_ADS_FEE_MULTIPLIER = Number(process.env.META_ADS_FEE_MULTIPLIER || 1.15);
+const META_ADS_MIN_RESERVE = Number(process.env.META_ADS_MIN_RESERVE || 10);
 
 async function initManagedAdsTable() {
   try {
@@ -10395,9 +10406,6 @@ async function metaGraphRequest(endpoint, method = 'GET', bodyObj = null) {
   }
 }
 
-// ==========================================
-// 1. PÁGINA PONTE (/ir/:resellerId)
-// ==========================================
 app.get('/ir/:resellerId', async (req, res) => {
   try {
     const r = await pool.query(
@@ -10409,7 +10417,6 @@ app.get('/ir/:resellerId', async (req, res) => {
       [req.params.resellerId]
     );
     const row = r.rows[0];
-    // Prioriza o WhatsApp de vendas configurado no Ads; usa support_whatsapp apenas como fallback
     const rawPhone = row?.ads_whatsapp || row?.support_whatsapp || '';
     const digits = String(rawPhone).replace(/\D/g, '');
     if (digits.length < 10) {
@@ -10464,9 +10471,6 @@ app.get('/ir/:resellerId', async (req, res) => {
   }
 });
 
-// ==========================================
-// 2. ROTAS DO PAINEL (STATUS, CONFIG, LIGAR E PAUSAR)
-// ==========================================
 app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) => {
   try {
     const [resellerRes, campRes] = await Promise.all([
@@ -10562,7 +10566,6 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
     let adsetId = camp.adset_id || '';
     let adId = camp.ad_id || '';
 
-    // 1. Se ainda não tem conjunto de anúncios na Meta, duplica o conjunto modelo
     if (!adsetId) {
       const copyRes = await metaGraphRequest(`${META_TEMPLATE_ADSET_ID}/copies`, 'POST', {
         deep_copy: true,
@@ -10578,7 +10581,6 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       }
       adsetId = String(copyRes.data.copied_adset_id);
 
-      // Atualiza orçamento e ativa o novo conjunto
       const updRes = await metaGraphRequest(adsetId, 'POST', {
         daily_budget: budgetCents,
         status: 'ACTIVE',
@@ -10587,7 +10589,6 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
         return res.status(400).json({ error: `Erro ao ativar conjunto na Meta: ${updRes.error}` });
       }
     } else {
-      // 2. Se já existe conjunto, apenas atualiza orçamento e ativa
       const updRes = await metaGraphRequest(adsetId, 'POST', {
         daily_budget: budgetCents,
         status: 'ACTIVE',
@@ -10649,9 +10650,6 @@ app.post('/api/ads/managed/pause', auth, async (req, res) => {
   }
 });
 
-// ==========================================
-// 3. ROBÔ DE COBRANÇA (+15%) E PAUSA POR SALDO BAIXO (A CADA 15 MIN)
-// ==========================================
 let managedAdsBillingRunning = false;
 
 async function runManagedAdsBilling() {
@@ -10661,7 +10659,7 @@ async function runManagedAdsBilling() {
   try {
     const todayKey = getTodayBrKey();
     const { rows } = await pool.query(`
-      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.bot_name, r.natv_api_key, r.gestor_token
+      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.alerts_whatsapp, r.bot_name, r.natv_api_key, r.gestor_token
       FROM reseller_ads_campaigns c
       JOIN resellers r ON r.id = c.reseller_id
       WHERE c.status = 'ACTIVE'
@@ -10671,7 +10669,6 @@ async function runManagedAdsBilling() {
 
     for (const row of rows) {
       try {
-        // 1. Consulta gasto real de hoje na Meta
         const insRes = await metaGraphRequest(
           `${row.adset_id}/insights?fields=spend&date_preset=today`,
           'GET'
@@ -10685,7 +10682,6 @@ async function runManagedAdsBilling() {
 
         let currentWallet = Number(row.wallet_balance || 0);
 
-        // 2. Debita o gasto real + 15% direto da carteira do revendedor
         if (deltaSpend >= 0.05) {
           const chargeAmount = Number((deltaSpend * META_ADS_FEE_MULTIPLIER).toFixed(2));
           if (!isVipReseller(row)) {
@@ -10717,7 +10713,6 @@ async function runManagedAdsBilling() {
           );
         }
 
-        // 3. Pausa automática se o saldo atingir a reserva mínima (R$ 10,00)
         if (!isVipReseller(row) && currentWallet <= META_ADS_MIN_RESERVE) {
           await metaGraphRequest(row.adset_id, 'POST', { status: 'PAUSED' });
           await pool.query(
@@ -10726,10 +10721,12 @@ async function runManagedAdsBilling() {
           );
           console.warn(`⏸️ [ADS PAUSADO] Revenda ${String(row.reseller_id).slice(0, 8)} pausada por saldo baixo (R$ ${formatBRL(currentWallet)}).`);
 
-          const notifyDigits = String(row.support_whatsapp || row.ads_whatsapp || '').replace(/\D/g, '');
-          if (notifyDigits.length >= 10) {
+          const notifyPhone = getResellerAlertsPhone(row) || (() => {
+            const d = String(row.ads_whatsapp || '').replace(/\D/g, '');
+            return d.length >= 10 ? (d.length <= 11 ? `55${d}` : d) : '';
+          })();
+          if (notifyPhone) {
             const instName = await resolveSalesInstanceName(row.reseller_id, null);
-            const notifyPhone = notifyDigits.length <= 11 ? `55${notifyDigits}` : notifyDigits;
             const alertMsg =
               `⏸️ *Anúncio Pausado por Saldo Baixo*\n\n` +
               `Seu saldo na carteira chegou a *R$ ${formatBRL(currentWallet)}* (reserva de segurança para o ${row.bot_name || 'bot'} continuar respondendo seus clientes).\n\n` +
@@ -10751,6 +10748,8 @@ async function runManagedAdsBilling() {
 
 setInterval(runManagedAdsBilling, 15 * 60 * 1000);
 
-
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
+
+
+
