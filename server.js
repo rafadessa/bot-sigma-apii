@@ -6189,7 +6189,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           }
         }
 
-        if (fnName === 'configurar_clouddy')
+                if (fnName === 'configurar_clouddy')
 
 
           if (lead.natv_username && lead.natv_password && toolResult === 'ok') {
