@@ -9360,6 +9360,28 @@ app.post('/api/admin/ads/link-campaign', async (req, res) => {
   }
 });
 
+app.post('/api/admin/ads/unlink-campaign', async (req, res) => {
+  const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
+  const providedKey = String(
+    req.query.key || req.query.token || req.body?.key || req.header('x-admin-token') || ''
+  ).trim();
+  if (providedKey !== secretKey) {
+    return res.status(403).json({ ok: false, error: 'Acesso negado' });
+  }
+
+  const reseller_id = String(req.body?.reseller_id || '').trim();
+  if (!reseller_id) {
+    return res.status(400).json({ ok: false, error: 'Selecione o revendedor.' });
+  }
+
+  try {
+    await pool.query('DELETE FROM reseller_ads_campaigns WHERE reseller_id = $1', [reseller_id]);
+    return res.json({ ok: true, message: 'Campanha desvinculada! Já pode subir uma nova direto pelo painel.' });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.post('/admin-secreto/set-panel', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(req.query.key || req.body?.key || '').trim();
