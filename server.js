@@ -10927,36 +10927,33 @@ app.post('/api/ads/managed/sync', auth, async (req, res) => {
   }
 });
 
-app.post('/api/ads/managed/config', auth, async (req, res) => {
-  const cleanWhats = String(req.body?.ads_whatsapp || '').replace(/\D/g, '');
-  const budget = Number(String(req.body?.daily_budget || 30).replace(',', '.'));
-
-  if (cleanWhats.length < 10) {
-    return res.status(400).json({ error: 'Informe um número de WhatsApp de vendas válido (com DDD).' });
-  }
-  if (!Number.isFinite(budget) || budget < 10) {
-    return res.status(400).json({ error: 'O orçamento diário mínimo é R$ 10,00.' });
-  }
-
+app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) => {
   try {
-    await pool.query(
-      `INSERT INTO reseller_ads_campaigns (reseller_id, ads_whatsapp, daily_budget, updated_at)
-       VALUES ($1, $2, $3, NOW())
-       ON CONFLICT (reseller_id) DO UPDATE SET
-         ads_whatsapp = EXCLUDED.ads_whatsapp,
-         daily_budget = EXCLUDED.daily_budget,
-         updated_at = NOW()`,
-      [req.user.id, cleanWhats, budget]
-    );
+    const [resellerRes, campRes] = await Promise.all([
+      pool.query('SELECT id, name, wallet_balance, support_whatsapp, natv_api_key, gestor_token FROM resellers WHERE id = $1', [req.user.id]),
+      pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
+    ]);
+    const reseller = resellerRes.rows[0] || {};
+    const camp = campRes.rows[0] || {};
+
     res.json({
-      success: true,
-      ads_whatsapp: cleanWhats,
-      daily_budget: budget,
+      configured_on_server: Boolean(META_SYSTEM_USER_TOKEN && META_TEMPLATE_ADSET_ID),
+      fee_percent: Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100),
+      min_reserve: META_ADS_MIN_RESERVE,
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
+      wallet_balance: isVipReseller(reseller)
+        ? Math.max(Number(reseller.wallet_balance || 0), 500)
+        : Number(reseller.wallet_balance || 0),
+      ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
+      daily_budget: Number(camp.daily_budget || 30),
+      status: camp.status || 'PAUSED',
+      adset_id: camp.adset_id || null,
+      last_billed_spend: Number(camp.last_billed_spend || 0),
+      total_billed: Number(camp.total_billed || 0),
     });
   } catch (err) {
-    console.error('❌ [POST /api/ads/managed/config]:', err.message);
-    res.status(500).json({ error: 'Erro ao salvar configurações do Ads.' });
+    console.error('❌ [GET /api/ads/managed/status]:', err.message);
+    res.status(500).json({ error: 'Erro ao carregar status do Ads gerenciado.' });
   }
 });
 
