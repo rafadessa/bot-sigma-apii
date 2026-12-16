@@ -2963,6 +2963,17 @@ function isThinkingOrDeferringMessage(text) {
   );
 }
 
+function isOptOutMessage(text) {
+  const clean = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!clean) return false;
+  return /\b(nao quero mais|parem de mandar|para de mandar|nao mande mais|nao me mande|nao tenho interesse|nao quero|desisto|pode cancelar|me tira da lista|pare de enviar)\b/i.test(
+    clean
+  );
+}
+
 function normalizeTvSlug(rawBrand) {
   const s = String(rawBrand || '')
     .toLowerCase()
@@ -5235,7 +5246,24 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         String(lead.stage || '').toUpperCase() === 'TESTE' || Boolean(lead.natv_username);
       const saidWillThinkNow = !isSupportBot && alreadyTested && isThinkingOrDeferringMessage(text);
 
-      if (saidWillThinkNow) {
+    if (!isSupportBot && isOptOutMessage(text)) {
+  await pool.query(
+    `UPDATE leads
+     SET needs_human = true,
+         test_ending_alert_sent = true,
+         test_ended_alert_sent = true,
+         followup_step = 99,
+         thinking_followup_sent = true
+     WHERE reseller_id = $1
+       AND (id = $2 OR ($3::text IS NOT NULL AND phone = $3))`,
+    [activeReseller.id, lead.id, nextPhone || lead.phone || null]
+  );
+  lead.needs_human = true;
+  console.log(`🛑 [OPT-OUT] Cliente pediu para parar (${remoteJid}). IA pausada e todos os avisos cancelados.`);
+}
+      
+        
+            if (saidWillThinkNow) {
         await pool.query(
           `UPDATE leads
            SET last_message = $1,
@@ -6848,13 +6876,35 @@ app.post('/api/leads/:leadId/messages', auth, async (req, res) => {
 });
 
 app.post('/api/leads/:leadId/toggle-ai', auth, async (req, res) => {
-  const { pause_ai, needs_human, ai_paused } = req.body || {};
-  const paused = Boolean(pause_ai ?? needs_human ?? ai_paused);
+  const { pause_ai, needs_human, ai_paused, paused: pausedFlag } = req.body || {};
+  const paused = Boolean(pause_ai ?? needs_human ?? ai_paused ?? pausedFlag);
   try {
-    await pool.query(
-      'UPDATE leads SET needs_human = $1 WHERE id = $2 AND reseller_id = $3',
-      [paused, req.params.leadId, req.user.id]
+    const leadRes = await pool.query(
+      'SELECT id, phone FROM leads WHERE id = $1 AND reseller_id = $2',
+      [req.params.leadId, req.user.id]
     );
+    const lead = leadRes.rows[0];
+    if (!lead) return res.status(404).json({ error: 'Lead não encontrado' });
+
+    if (paused) {
+      await pool.query(
+        `UPDATE leads
+         SET needs_human = true,
+             test_ending_alert_sent = true,
+             test_ended_alert_sent = true,
+             followup_step = 99,
+             thinking_followup_sent = true
+         WHERE reseller_id = $1
+           AND (id = $2 OR ($3::text IS NOT NULL AND phone = $3))`,
+        [req.user.id, lead.id, lead.phone || null]
+      );
+    } else {
+      await pool.query(
+        'UPDATE leads SET needs_human = false WHERE id = $1 AND reseller_id = $2',
+        [lead.id, req.user.id]
+      );
+    }
+
     res.json({ success: true, needs_human: paused, ai_paused: paused });
   } catch (err) {
     console.error('❌ [ERRO /toggle-ai]:', err.message);
