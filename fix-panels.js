@@ -10,12 +10,12 @@ const pool = new Pool({
 // Exemplo: ['plus tv', 'fran'] ou deixe vazio para apenas listar
 // ==========================================================
 const REVENDAS_LIFE = [
-  // 'nome_da_revenda_life_1',
+  'natv',
 ];
 
 const REVENDAS_SLIM = [
-  // 'plus tv',
-  // 'natv',
+   'plus tv',
+  
 ];
 
 async function run() {
