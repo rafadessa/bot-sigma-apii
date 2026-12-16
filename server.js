@@ -11132,19 +11132,42 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       }
     }
 
+    // Garante que a campanha pai esteja ativa: conjunto e anúncios ativos dentro de
+    // uma campanha pausada não entregam. O conjunto copiado do modelo herda a campanha do modelo.
+    let parentCampaignId = '';
+    let campaignActivated = false;
+    try {
+      const campInfo = await metaGraphRequest(`${adsetId}?fields=campaign_id`, 'GET');
+      parentCampaignId = String(campInfo.data?.campaign_id || '').trim();
+      if (parentCampaignId) {
+        const campActRes = await metaGraphRequest(parentCampaignId, 'POST', { status: 'ACTIVE' });
+        campaignActivated = campActRes.ok;
+        if (campActRes.ok) {
+          console.log(`✅ [ADS START] Campanha ${parentCampaignId} ativada (conjunto ${adsetId}).`);
+        } else {
+          console.warn(`⚠️ [ADS START] Não foi possível ativar a campanha ${parentCampaignId}: ${campActRes.error}`);
+        }
+      } else {
+        console.warn(`⚠️ [ADS START] Não foi possível identificar a campanha do conjunto ${adsetId}: ${campInfo.error || 'sem campaign_id'}`);
+      }
+    } catch (err) {
+      console.warn('⚠️ [ADS START] Falha ao verificar a campanha pai:', err.message);
+    }
+
     await pool.query(
       `INSERT INTO reseller_ads_campaigns
-         (reseller_id, ads_whatsapp, adset_id, meta_adset_id, ad_id, daily_budget, status, last_billed_date, updated_at)
-       VALUES ($1, $2, $3, $3, $4, $5, 'ACTIVE', $6, NOW())
+         (reseller_id, ads_whatsapp, adset_id, meta_adset_id, meta_campaign_id, ad_id, daily_budget, status, last_billed_date, updated_at)
+       VALUES ($1, $2, $3, $3, $7, $4, $5, 'ACTIVE', $6, NOW())
        ON CONFLICT (reseller_id) DO UPDATE SET
          ads_whatsapp = EXCLUDED.ads_whatsapp,
          adset_id = EXCLUDED.adset_id,
          meta_adset_id = EXCLUDED.meta_adset_id,
+         meta_campaign_id = COALESCE(NULLIF(EXCLUDED.meta_campaign_id, ''), reseller_ads_campaigns.meta_campaign_id),
          ad_id = COALESCE(EXCLUDED.ad_id, reseller_ads_campaigns.ad_id),
          daily_budget = EXCLUDED.daily_budget,
          status = 'ACTIVE',
          updated_at = NOW()`,
-      [req.user.id, cleanWhats, adsetId, adId || null, budget, getTodayBrKey()]
+      [req.user.id, cleanWhats, adsetId, adId || null, budget, getTodayBrKey(), parentCampaignId || null]
     );
 
     // Já sincroniza o gasto imediatamente após ativar/atualizar
@@ -11159,11 +11182,16 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       is_vip: isVip,
       unlimited: isVip,
       copy_strategy: copyStrategy,
+      campaign_id: parentCampaignId || null,
+      campaign_activated: campaignActivated,
       message: (isVip
         ? `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (chave VIP ilimitada, sem cobrança).`
         : `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`)
         + (copyStrategy === 'shallow_copy_reuse_creatives'
-          ? ' Atenção: os anúncios do conjunto não puderam ser copiados pelo Meta e foram recriados; confira no Gerenciador de Anúncios se estão Ativos.'
+          ? ' Atenção: os anúncios do conjunto não puderam ser copiados pelo Meta e foram recriados.'
+          : '')
+        + (parentCampaignId && !campaignActivated
+          ? ' Atenção: não foi possível ativar a campanha pai no Meta; ative-a manualmente no Gerenciador de Anúncios, senão o conjunto não entrega.'
           : ''),
     });
   } catch (err) {
