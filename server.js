@@ -862,7 +862,7 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
   const userId = req.user.id;
   const forceSync = req.query.force === '1' || req.query.force === 'true';
   try {
-    const r = await pool.query(
+       const r = await pool.query(
       'SELECT id, natv_api_key, sigma_base_url, natv_credits, gestor_provider, gestor_token, wallet_balance, trial_started_at, trial_expires_at, trial_used FROM resellers WHERE id = $1',
       [userId]
     );
@@ -877,8 +877,9 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
         natv_credits: cached.credits,
         sigma_credits: cached.credits,
         credits: cached.credits,
-        wallet_balance: reseller.wallet_balance,
-        trial,
+               wallet_balance: isVipReseller(reseller)
+          ? Math.max(Number(reseller.wallet_balance || 0), 500)
+          : reseller.wallet_balance, trial,
       });
     }
 
@@ -907,8 +908,9 @@ app.get('/api/reseller/sync-credits', auth, async (req, res) => {
       natv_credits: credits,
       sigma_credits: credits,
       credits,
-      wallet_balance: reseller.wallet_balance,
-      trial,
+              wallet_balance: isVipReseller(reseller)
+          ? Math.max(Number(reseller.wallet_balance || 0), 500)
+          : reseller.wallet_balance,trial,
     });
   } catch (err) {
     console.error('❌ [SYNC-CREDITS] Erro:', err.message);
