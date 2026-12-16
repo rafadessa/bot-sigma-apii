@@ -2156,7 +2156,111 @@ app.get('/api/wallet/summary', auth, async (req, res) => {
     res.status(500).json({ error: 'Erro ao carregar extrato da carteira.' });
   }
 });
+async function deleteNotifiqueClient(reseller, lead) {
+  if (!isNotifiqueReseller(reseller)) return { ok: false, skipped: true };
 
+  const token = reseller.gestor_token.trim();
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  const idsToDelete = new Set();
+  if (lead?.notifique_client_id) {
+    const numId = Number(lead.notifique_client_id);
+    if (numId > 0) idsToDelete.add(numId);
+  }
+
+  if (lead?.natv_username) {
+    const byUser = await findNotifiqueClientByUsername(token, lead.natv_username).catch(() => null);
+    if (byUser?.id > 0) idsToDelete.add(Number(byUser.id));
+  }
+
+  const whats = getCleanBrazilWhats(lead?.phone);
+  if (whats) {
+    const byWhats = await findNotifiqueClientByWhats(token, whats).catch(() => null);
+    if (byWhats?.id > 0) idsToDelete.add(Number(byWhats.id));
+  }
+
+  if (idsToDelete.size === 0) {
+    console.log(`ℹ️ [NOTIFIQUE DELETE] Nenhum cadastro antigo encontrado para remover (${whats || lead?.natv_username || '-'}).`);
+    return { ok: true, deletedCount: 0 };
+  }
+
+  let deletedCount = 0;
+  for (const clientId of idsToDelete) {
+    try {
+      const delRes = await fetch(`${NOTIFIQUE_API_BASE}/clientes/${encodeURIComponent(clientId)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      const delBody = await delRes.text().catch(() => '');
+      console.log(`🗑️ [NOTIFIQUE DELETE] Cliente #${clientId} | Status ${delRes.status} | Resp: ${delBody.slice(0, 200)}`);
+      if (delRes.ok || delRes.status === 404) {
+        deletedCount++;
+      }
+    } catch (err) {
+      console.error(`❌ [NOTIFIQUE DELETE] Erro ao deletar cliente #${clientId}:`, err.message);
+    }
+  }
+
+  return { ok: deletedCount > 0, deletedCount };
+}
+
+async function hasClientAlreadyTested(activeReseller, lead) {
+  if (!lead) return false;
+
+  // 1. Verifica no próprio lead atual
+  if (lead.test_created_at || lead.natv_username) {
+    return true;
+  }
+
+  // 2. Verifica se o mesmo número já testou em outro atendimento da revenda
+  const cleanDigits = String(lead.phone || '').endsWith('@lid')
+    ? ''
+    : String(lead.phone || '').replace(/@.*$/, '').replace(/\D/g, '').slice(-10);
+
+  if (cleanDigits.length >= 8) {
+    const prevLeadRes = await pool.query(
+      `SELECT id, natv_username, notifique_client_id
+       FROM leads
+       WHERE reseller_id = $1
+         AND id <> $2
+         AND (test_created_at IS NOT NULL OR COALESCE(TRIM(natv_username), '') <> '')
+         AND phone NOT LIKE '%@lid'
+         AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $3
+       LIMIT 1`,
+      [activeReseller.id, lead.id, cleanDigits]
+    );
+    if (prevLeadRes.rows[0]) {
+      if (prevLeadRes.rows[0].notifique_client_id && !lead.notifique_client_id) {
+        lead.notifique_client_id = prevLeadRes.rows[0].notifique_client_id;
+      }
+      if (prevLeadRes.rows[0].natv_username && !lead.natv_username) {
+        lead.natv_username = prevLeadRes.rows[0].natv_username;
+      }
+      return true;
+    }
+  }
+
+  // 3. Se usa Notifique, consulta direto na API pelo WhatsApp
+  if (isNotifiqueReseller(activeReseller)) {
+    const whats = getCleanBrazilWhats(lead.phone);
+    if (whats) {
+      const found = await findNotifiqueClientByWhats(activeReseller.gestor_token.trim(), whats).catch(() => null);
+      if (found?.id) {
+        lead.notifique_client_id = String(found.id);
+        await pool.query(
+          'UPDATE leads SET notifique_client_id = $1 WHERE id = $2',
+          [String(found.id), lead.id]
+        ).catch(() => {});
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
 // ==========================================
 // 4.5 INTEGRAÇÃO NATIVA NOTIFIQUE
 // ==========================================
@@ -3237,6 +3341,14 @@ REGRA CRÍTICA — E-MAIL OBRIGATÓRIO ANTES DE QUALQUER TESTE:
   • Se estiver como \`Não informado\`, NÃO chame \`gerar_teste\` ainda! Somente DEPOIS de confirmar que o cliente instalou e abriu o *aplicativo CORRETO* indicado para a TV/aparelho dele (conferindo a foto da tela inicial), peça o e-mail dele (ex: "Perfeito! Qual é o seu melhor e-mail para eu já cadastrar e liberar seu teste grátis de ${trialLabel}?").
   • Se o cliente tentar pular ou não informar um e-mail válido (com @ e domínio), explique com educação que precisa de um e-mail válido para liberar o teste.
   • Assim que informar um e-mail válido (ou se já constar em [DADOS ATUAIS DO LEAD]), chame \`gerar_teste\` imediatamente passando \`email\` e \`app_name\`.
+REGRA OBRIGATÓRIA — CLIENTE QUE JÁ TESTOU (NUNCA REUTILIZAR TESTE):
+- NUNCA reutilize, reenvie ou reaproveite dados de um teste antigo (testes reaproveitados no Notifique geram erro no Clouddy).
+- Sempre que \`gerar_teste\` ou \`configurar_clouddy\` retornar \`already_tested: true\`:
+  1. Avise o cliente com educação que já consta um teste grátis realizado anteriormente no número dele.
+  2. Pergunte se ele gostou e quer ativar um plano agora ou se teve algum problema e não conseguiu testar.
+  3. SOMENTE se o cliente responder que NÃO conseguiu testar (ex.: deu erro, não abriu, teve dificuldade para instalar):
+     - Chame a ferramenta \`recriar_teste_notifique\` passando \`email\` e \`app_name\` (ela apaga o cadastro antigo no Notifique e cria um teste novo do zero).
+     - Se o aplicativo for *CLOUDDY*, entregue o novo E-mail e Senha retornados pela ferramenta (incluindo o aviso da licença anual de R$ 22,00).
 
 REGRA DE RESPEITO QUANDO O CLIENTE DIZ QUE VAI PENSAR APÓS O TESTE:
 - Se o cliente que JÁ FEZ TESTE responder que vai pensar, que depois responde, que vai conversar com alguém ou ver mais tarde:
@@ -4619,13 +4731,12 @@ app.get('/api/novidades', auth, async (req, res) => {
   }
 });
 
-async function createNatvTestForLead(activeReseller, lead, passedEmail = '', forceNew = false) {
+async function createNatvTestForLead(activeReseller, lead, passedEmail = '', forceNew = false, markRecreated = false) {
   if (!getSigmaTokenForReseller(activeReseller) && !isNotifiqueReseller(activeReseller)) {
     return { ok: false, error: 'Revendedor sem Token da API Sigma configurado.' };
   }
 
   const trialHours = getTrialHoursForReseller(activeReseller);
-  const trialMinutes = trialHours * 60;
 
   const candidateEmail = String(passedEmail || lead.email || '').trim().toLowerCase();
   if (!isValidEmail(candidateEmail)) {
@@ -4641,28 +4752,21 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     await pool.query('UPDATE leads SET email = $1 WHERE id = $2', [candidateEmail, lead.id]);
   }
 
-  const existingAgeMin = lead.test_created_at
-    ? (Date.now() - new Date(lead.test_created_at).getTime()) / 60000
-    : Infinity;
-
-  if (
-    !forceNew &&
-    lead.natv_username &&
-    lead.natv_password &&
-    Number.isFinite(existingAgeMin) &&
-    existingAgeMin >= 0 &&
-    existingAgeMin < trialMinutes
-  ) {
-    console.log(
-      `🔒 [TRAVA MESMO TESTE] Teste ${lead.natv_username} ainda válido (${Math.round(existingAgeMin)}/${trialMinutes} min). Reaproveitando para app: ${lead.chosen_app || 'padrão'}.`
-    );
-    return {
-      ok: true,
-      reused: true,
-      usuario: lead.natv_username,
-      senha: lead.natv_password,
-      dominio: getResellerHdPlayerHost(activeReseller) || lead.natv_domain || process.env.XTREAM_HOST || '',
-    };
+  // BLOQUEIO: Nunca reutiliza teste antigo. Avisa que já testou.
+  if (!forceNew) {
+    const alreadyTested = await hasClientAlreadyTested(activeReseller, lead);
+    if (alreadyTested) {
+      console.log(`⛔ [BLOQUEIO JÁ TESTOU] Lead ${lead.id} (${lead.phone}) já realizou teste anteriormente.`);
+      return {
+        ok: false,
+        already_tested: true,
+        error:
+          'Este cliente JÁ REALIZOU um teste grátis anteriormente. NÃO reutilize nem gere um novo teste agora. Avise o cliente com educação que ele já realizou um teste anteriormente e pergunte se deseja ativar um plano ou se teve algum problema e não conseguiu testar.',
+      };
+    }
+  } else if (isNotifiqueReseller(activeReseller)) {
+    // Ao recriar teste no Notifique, remove primeiro o cadastro antigo para não dar erro no Clouddy
+    await deleteNotifiqueClient(activeReseller, lead);
   }
 
   try {
@@ -4678,6 +4782,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
       }
       createdUser = {
         id: null,
+        notifique_client_id: ntTest.clientId ? String(ntTest.clientId) : null,
         server_id: null,
         package_id: null,
         username: ntTest.username,
@@ -4740,6 +4845,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
 
       createdUser = {
         id: customer.id || null,
+        notifique_client_id: null,
         server_id: customer.server_id || basePayload.server_id,
         package_id: customer.package_id || basePayload.package_id,
         username: customer.username,
@@ -4751,6 +4857,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
 
     lead.stage = 'TESTE';
     lead.sigma_customer_id = createdUser.id || lead.sigma_customer_id || null;
+    lead.notifique_client_id = createdUser.notifique_client_id || null;
     lead.sigma_server_id = createdUser.server_id || lead.sigma_server_id || null;
     lead.sigma_package_id = createdUser.package_id || lead.sigma_package_id || null;
     lead.natv_username = createdUser.username;
@@ -4762,6 +4869,7 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
     lead.test_ended_alert_sent = false;
     lead.thinking_after_test = false;
     lead.thinking_followup_sent = false;
+    if (markRecreated) lead.test_recreated = true;
 
     await pool.query(
       `UPDATE leads
@@ -4769,6 +4877,8 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
            sigma_customer_id = COALESCE($5, sigma_customer_id),
            sigma_server_id = COALESCE($6, sigma_server_id),
            sigma_package_id = COALESCE($7, sigma_package_id),
+           notifique_client_id = $8,
+           test_recreated = CASE WHEN $9 THEN true ELSE COALESCE(test_recreated, false) END,
            natv_username = $1,
            natv_password = $2,
            natv_domain = COALESCE($3, natv_domain),
@@ -4789,6 +4899,8 @@ async function createNatvTestForLead(activeReseller, lead, passedEmail = '', for
         createdUser.id || null,
         createdUser.server_id || null,
         createdUser.package_id || null,
+        createdUser.notifique_client_id || null,
+        Boolean(markRecreated),
       ]
     );
 
@@ -5423,6 +5535,27 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           },
         },
       },
+            {
+        type: 'function',
+        function: {
+          name: 'recriar_teste_notifique',
+          description: 'Deleta o cadastro antigo do cliente no Notifique e cria um teste totalmente novo. Use SOMENTE quando o cliente já testou antes e disse explicitamente que NÃO conseguiu testar.',
+          parameters: {
+            type: 'object',
+            properties: {
+              email: {
+                type: 'string',
+                description: 'E-mail válido do cliente.',
+              },
+              app_name: {
+                type: 'string',
+                description: 'Nome do aplicativo que o cliente está usando (ex: CLOUDDY, ZUXO PLAYER, SLIM SMART).',
+              },
+            },
+            required: [],
+          },
+        },
+      },
       {
         type: 'function',
         function: {
@@ -5894,14 +6027,14 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           }
         }
 
-        if (fnName === 'gerar_teste') {
+                if (fnName === 'gerar_teste') {
           const passedApp = String(args.app_name || '').trim();
           const passedEmail = String(args.email || '').trim().toLowerCase();
           if (passedApp && passedApp.toUpperCase() !== String(lead.chosen_app || '').toUpperCase()) {
             lead.chosen_app = passedApp;
             await pool.query('UPDATE leads SET chosen_app = $1 WHERE id = $2', [passedApp, lead.id]);
           }
-          const created = await createNatvTestForLead(activeReseller, lead, passedEmail);
+          const created = await createNatvTestForLead(activeReseller, lead, passedEmail, false);
           if (created.ok) {
             toolResult = JSON.stringify({
               email_cliente: lead.email,
@@ -5911,8 +6044,92 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
               senha: created.senha,
               dominio: created.dominio,
             });
+          } else if (created.already_tested) {
+            toolResult = JSON.stringify({
+              ok: false,
+              already_tested: true,
+              instrucao: created.error,
+            });
           } else {
             toolResult = created.error || 'Erro ao gerar teste.';
+          }
+        }
+
+        if (fnName === 'recriar_teste_notifique') {
+          const passedApp = String(args.app_name || lead.chosen_app || '').trim();
+          const passedEmail = String(args.email || lead.email || '').trim().toLowerCase();
+
+          if (lead.test_recreated) {
+            toolResult = JSON.stringify({
+              ok: false,
+              limite_atingido: true,
+              instrucao:
+                'Este cliente já teve o teste deletado e recriado anteriormente. Não gere outro teste; conduza para ativação de plano ou suporte humano se necessário.',
+            });
+          } else if (!isValidEmail(passedEmail)) {
+            toolResult = 'Erro: peça primeiro um e-mail válido ao cliente antes de recriar o teste.';
+          } else {
+            if (passedApp && passedApp.toUpperCase() !== String(lead.chosen_app || '').toUpperCase()) {
+              lead.chosen_app = passedApp;
+              await pool.query('UPDATE leads SET chosen_app = $1 WHERE id = $2', [passedApp, lead.id]);
+            }
+
+            // Deleta o antigo no Notifique (forceNew = true) e cria um teste novo
+            const recreated = await createNatvTestForLead(activeReseller, lead, passedEmail, true, true);
+            if (!recreated.ok) {
+              toolResult = recreated.error || 'Erro ao recriar teste no Notifique.';
+            } else {
+              lead._justRecreatedTest = true;
+              const isClouddy = String(lead.chosen_app || passedApp || '').toUpperCase().includes('CLOUDDY');
+
+              if (isClouddy) {
+                const waitClouddyMsg =
+                  'Perfeito! Já apaguei o teste anterior e estou criando um acesso *Clouddy* totalmente novo pra você agora. Demora uns minutinhos, assim que finalizar eu te mando os dados por aqui! 📺⏳';
+                await sendWhatsAppWithFallback(instance, remoteJid, fallbackJid, waitClouddyMsg, key);
+                await pool.query(
+                  `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
+                  [lead.id, waitClouddyMsg]
+                ).catch(() => {});
+
+                const host = getResellerHdPlayerHost(activeReseller) || recreated.dominio || lead.natv_domain;
+                const clouddyRes = await addPlaylistToClouddy({
+                  email: passedEmail,
+                  playlistName: activeReseller.bot_name || 'TV Online',
+                  m3uUrl: host,
+                  xtreamUser: recreated.usuario,
+                  xtreamPass: recreated.senha,
+                });
+
+                if (clouddyRes.ok) {
+                  toolResult = JSON.stringify({
+                    ok: true,
+                    recriado: true,
+                    clouddy_email: clouddyRes.clouddyEmail || clouddyRes.email,
+                    clouddy_password: clouddyRes.clouddyPassword || clouddyRes.password,
+                    instrucao:
+                      'Novo teste criado e configurado no Clouddy! Envie este clouddy_email e clouddy_password sem asteriscos e inclua o aviso da licença anual de R$ 22,00 do Clouddy.',
+                  });
+                } else {
+                  toolResult = JSON.stringify({
+                    ok: false,
+                    erro: clouddyRes.error || 'Falha na automação do Clouddy após recriar o teste.',
+                    instrucao: 'A configuração automática do Clouddy falhou. Chame chamar_humano para o suporte finalizar.',
+                  });
+                }
+              } else {
+                toolResult = JSON.stringify({
+                  ok: true,
+                  recriado: true,
+                  email_cliente: lead.email,
+                  app_escolhido: lead.chosen_app || '',
+                  codigo_watch_hub: activeReseller.watch_hub_code || '',
+                  usuario: recreated.usuario,
+                  senha: recreated.senha,
+                  dominio: recreated.dominio,
+                  instrucao: 'Novo teste criado após excluir o antigo! Entregue os novos dados de acesso no formato do aplicativo escolhido.',
+                });
+              }
+            }
           }
         }
 
@@ -5972,37 +6189,8 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           }
         }
 
-        if (fnName === 'configurar_clouddy') {
-          const contactEmail = String(args.client_email || lead.email || '').trim();
+        if (fnName === 'configurar_clouddy')
 
-          if (String(lead.chosen_app || '').toUpperCase() !== 'CLOUDDY') {
-            lead.chosen_app = 'CLOUDDY';
-            await pool.query('UPDATE leads SET chosen_app = $1 WHERE id = $2', ['CLOUDDY', lead.id]);
-          }
-
-          const ageMin = lead.test_created_at
-            ? (Date.now() - new Date(lead.test_created_at).getTime()) / 60000
-            : Infinity;
-          const testStillValid =
-            Boolean(lead.natv_username && lead.natv_password) &&
-            Number.isFinite(ageMin) &&
-            ageMin >= 0 &&
-            ageMin < getTrialHoursForReseller(activeReseller) * 60;
-
-          if (!testStillValid) {
-            if (!isValidEmail(contactEmail)) {
-              toolResult = 'Erro: peça primeiro um e-mail válido ao cliente para liberar o teste antes de configurar o Clouddy.';
-            } else {
-              const autoTest = await createNatvTestForLead(activeReseller, lead, contactEmail);
-              if (!autoTest.ok) {
-                toolResult = autoTest.error || 'Erro ao gerar teste antes de configurar o Clouddy.';
-              } else {
-                lead.natv_username = autoTest.usuario;
-                lead.natv_password = autoTest.senha;
-                lead.natv_domain = autoTest.dominio || lead.natv_domain;
-              }
-            }
-          }
 
           if (lead.natv_username && lead.natv_password && toolResult === 'ok') {
             const waitClouddyMsg =
@@ -7201,9 +7389,11 @@ async function initFollowupColumns() {
       ADD COLUMN IF NOT EXISTS test_ended_alert_sent BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS archived BOOLEAN DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS last_client_message_at TIMESTAMPTZ,
-      ADD COLUMN IF NOT EXISTS sigma_customer_id TEXT,
+            ADD COLUMN IF NOT EXISTS sigma_customer_id TEXT,
       ADD COLUMN IF NOT EXISTS sigma_server_id TEXT,
-      ADD COLUMN IF NOT EXISTS sigma_package_id TEXT;
+      ADD COLUMN IF NOT EXISTS sigma_package_id TEXT,
+      ADD COLUMN IF NOT EXISTS notifique_client_id TEXT,
+      ADD COLUMN IF NOT EXISTS test_recreated BOOLEAN DEFAULT FALSE;
     `);
 
     await pool.query(`
