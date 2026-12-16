@@ -10553,7 +10553,7 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ [UNCAUGHT EXCEPTION]:', err);
 });
 
-// ============================================================================
+  // ============================================================================
 // MÓDULO ADS GERENCIADO (ADS DO SÉRGIO)
 // ============================================================================
 const META_SYSTEM_USER_TOKEN = (process.env.META_SYSTEM_USER_TOKEN || '').trim();
@@ -10579,13 +10579,17 @@ async function initManagedAdsTable() {
         last_billed_date TEXT,
         last_billed_spend NUMERIC(10,2) DEFAULT 0,
         total_billed NUMERIC(12,2) DEFAULT 0,
+        last_sync_at TIMESTAMPTZ,
+        last_sync_error TEXT,
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
     await pool.query(`
       ALTER TABLE reseller_ads_campaigns
       ADD COLUMN IF NOT EXISTS meta_campaign_id TEXT,
-      ADD COLUMN IF NOT EXISTS meta_adset_id TEXT;
+      ADD COLUMN IF NOT EXISTS meta_adset_id TEXT,
+      ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
     `);
     console.log('✅ Tabela reseller_ads_campaigns verificada com sucesso.');
   } catch (err) {
@@ -10620,13 +10624,134 @@ async function metaGraphRequest(endpoint, method = 'GET', bodyObj = null) {
     const res = await fetchWithTimeout(url, opts, 20000);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const msg = data?.error?.message || `Meta API retornou HTTP ${res.status}`;
+      const msg = data?.error?.error_user_msg || data?.error?.message || `Meta API retornou HTTP ${res.status}`;
       return { ok: false, status: res.status, error: msg, data };
     }
     return { ok: true, status: res.status, data };
   } catch (err) {
     return { ok: false, error: err.message };
   }
+}
+
+// Sincroniza e debita o gasto de UMA revenda específica (usado pelo cron e ao abrir o painel)
+async function syncSingleResellerAdsBilling(resellerId) {
+  if (!META_SYSTEM_USER_TOKEN) {
+    return { ok: false, error: 'META_SYSTEM_USER_TOKEN não configurado no servidor.' };
+  }
+
+  const { rows } = await pool.query(
+    `SELECT c.*, r.wallet_balance, r.support_whatsapp, r.alerts_whatsapp, r.bot_name, r.natv_api_key, r.gestor_token
+     FROM reseller_ads_campaigns c
+     JOIN resellers r ON r.id = c.reseller_id
+     WHERE c.reseller_id = $1`,
+    [resellerId]
+  );
+  const row = rows[0];
+  if (!row) return { ok: false, error: 'Campanha não encontrada.' };
+
+  const targetObjectId = String(row.meta_adset_id || row.adset_id || row.meta_campaign_id || '').trim();
+  if (!targetObjectId) {
+    return { ok: false, error: 'Nenhum ID de conjunto (adset_id) ou campanha vinculado.' };
+  }
+
+  const todayKey = getTodayBrKey();
+
+  // Tenta buscar insights no ID principal; se falhar e houver meta_campaign_id diferente, tenta na campanha
+  let insRes = await metaGraphRequest(`${targetObjectId}/insights?fields=spend&date_preset=today`, 'GET');
+  if (!insRes.ok && row.meta_campaign_id && String(row.meta_campaign_id).trim() !== targetObjectId) {
+    const fallbackRes = await metaGraphRequest(
+      `${String(row.meta_campaign_id).trim()}/insights?fields=spend&date_preset=today`,
+      'GET'
+    );
+    if (fallbackRes.ok) insRes = fallbackRes;
+  }
+
+  if (!insRes.ok) {
+    const errMsg = `Meta API (${targetObjectId}): ${insRes.error}`;
+    console.error(`❌ [ADS SYNC FALHOU] Revenda ${String(resellerId).slice(0, 8)} -> ${errMsg}`);
+    await pool.query(
+      `UPDATE reseller_ads_campaigns SET last_sync_at = NOW(), last_sync_error = $1 WHERE reseller_id = $2`,
+      [errMsg, resellerId]
+    ).catch(() => {});
+    return { ok: false, error: errMsg };
+  }
+
+  const currentSpend = Number(insRes.data?.data?.[0]?.spend || 0);
+  const prevDate = row.last_billed_date || todayKey;
+  const prevSpend = prevDate === todayKey ? Number(row.last_billed_spend || 0) : 0;
+  const deltaSpend = Number((currentSpend - prevSpend).toFixed(2));
+
+  let currentWallet = Number(row.wallet_balance || 0);
+  let debitedNow = 0;
+
+  if (deltaSpend >= 0.01) {
+    const chargeAmount = Number((deltaSpend * META_ADS_FEE_MULTIPLIER).toFixed(2));
+    // Debita da carteira mesmo se a revenda for VIP no bot, pois Ads é saldo real de tráfego
+    await debitWallet(
+      row.reseller_id,
+      chargeAmount,
+      'ads',
+      `Consumo Ads (Meta R$ ${formatBRL(deltaSpend)} + ${Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100)}%)`
+    );
+    currentWallet = Math.max(0, Number((currentWallet - chargeAmount).toFixed(2)));
+    debitedNow = chargeAmount;
+
+    await pool.query(
+      `UPDATE reseller_ads_campaigns
+       SET last_billed_date = $1,
+           last_billed_spend = $2,
+           total_billed = COALESCE(total_billed, 0) + $3,
+           last_sync_at = NOW(),
+           last_sync_error = NULL,
+           updated_at = NOW()
+       WHERE reseller_id = $4`,
+      [todayKey, currentSpend, chargeAmount, row.reseller_id]
+    );
+
+    console.log(
+      `💸 [ADS BILLING] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta Hoje: R$ ${formatBRL(currentSpend)} | Debitado: R$ ${formatBRL(chargeAmount)} | Saldo: R$ ${formatBRL(currentWallet)}`
+    );
+  } else {
+    await pool.query(
+      `UPDATE reseller_ads_campaigns
+       SET last_billed_date = $1,
+           last_billed_spend = $2,
+           last_sync_at = NOW(),
+           last_sync_error = NULL
+       WHERE reseller_id = $3`,
+      [todayKey, prevDate !== todayKey ? 0 : prevSpend, row.reseller_id]
+    );
+  }
+
+  // Pausa automática se o saldo atingir a reserva mínima
+  if (row.status === 'ACTIVE' && currentWallet <= META_ADS_MIN_RESERVE) {
+    await metaGraphRequest(targetObjectId, 'POST', { status: 'PAUSED' });
+    await pool.query(
+      `UPDATE reseller_ads_campaigns SET status = 'PAUSED_NO_BALANCE', updated_at = NOW() WHERE reseller_id = $1`,
+      [row.reseller_id]
+    );
+    console.warn(`⏸️ [ADS PAUSADO] Revenda ${String(row.reseller_id).slice(0, 8)} pausada por saldo baixo (R$ ${formatBRL(currentWallet)}).`);
+
+    const notifyPhone = getResellerAlertsPhone(row) || (() => {
+      const d = String(row.ads_whatsapp || '').replace(/\D/g, '');
+      return d.length >= 10 ? (d.length <= 11 ? `55${d}` : d) : '';
+    })();
+    if (notifyPhone) {
+      const instName = await resolveSalesInstanceName(row.reseller_id, null);
+      const alertMsg =
+        `⏸️ *Anúncio Pausado por Saldo Baixo*\n\n` +
+        `Seu saldo na carteira chegou a *R$ ${formatBRL(currentWallet)}* (reserva de segurança para o ${row.bot_name || 'bot'} continuar respondendo seus clientes).\n\n` +
+        `Recarregue sua carteira no painel e clique em *Ativar Anúncio* novamente para voltar a receber leads! 🚀`;
+      await sendWhatsAppText(instName, notifyPhone, alertMsg).catch(() => {});
+    }
+  }
+
+  return {
+    ok: true,
+    today_spend: currentSpend,
+    debited_now: debitedNow,
+    wallet_balance: currentWallet,
+  };
 }
 
 app.get('/ir/:resellerId', async (req, res) => {
@@ -10696,6 +10821,17 @@ app.get('/ir/:resellerId', async (req, res) => {
 
 app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) => {
   try {
+    const campCheck = await pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]);
+    const existingCamp = campCheck.rows[0];
+
+    // Se a campanha estiver ACTIVE, sincroniza o gasto com a Meta ao abrir a aba (ou se force=1)
+    if (existingCamp?.status === 'ACTIVE' && (existingCamp.meta_adset_id || existingCamp.adset_id)) {
+      const lastSyncMs = existingCamp.last_sync_at ? new Date(existingCamp.last_sync_at).getTime() : 0;
+      if (req.query.force === '1' || Date.now() - lastSyncMs > 60 * 1000) {
+        await syncSingleResellerAdsBilling(req.user.id).catch(() => {});
+      }
+    }
+
     const [resellerRes, campRes] = await Promise.all([
       pool.query('SELECT id, name, wallet_balance, support_whatsapp FROM resellers WHERE id = $1', [req.user.id]),
       pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
@@ -10704,7 +10840,7 @@ app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) 
     const camp = campRes.rows[0] || {};
 
     res.json({
-      configured_on_server: Boolean(META_SYSTEM_USER_TOKEN && META_TEMPLATE_ADSET_ID),
+      configured_on_server: Boolean(META_SYSTEM_USER_TOKEN),
       fee_percent: Math.round((META_ADS_FEE_MULTIPLIER - 1) * 100),
       min_reserve: META_ADS_MIN_RESERVE,
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
@@ -10712,13 +10848,36 @@ app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) 
       ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
       daily_budget: Number(camp.daily_budget || 30),
       status: camp.status || 'PAUSED',
-      adset_id: camp.adset_id || null,
+      adset_id: camp.meta_adset_id || camp.adset_id || null,
+      meta_campaign_id: camp.meta_campaign_id || null,
+      today_spend: Number(camp.last_billed_spend || 0),
       last_billed_spend: Number(camp.last_billed_spend || 0),
       total_billed: Number(camp.total_billed || 0),
+      last_sync_at: camp.last_sync_at || null,
+      last_sync_error: camp.last_sync_error || null,
     });
   } catch (err) {
     console.error('❌ [GET /api/ads/managed/status]:', err.message);
     res.status(500).json({ error: 'Erro ao carregar status do Ads gerenciado.' });
+  }
+});
+
+app.post('/api/ads/managed/sync', auth, async (req, res) => {
+  try {
+    const result = await syncSingleResellerAdsBilling(req.user.id);
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Não foi possível sincronizar com a Meta.' });
+    }
+    res.json({
+      success: true,
+      ...result,
+      message:
+        result.debited_now > 0
+          ? `Sincronizado! Gasto hoje: R$ ${formatBRL(result.today_spend)} | Debitado: R$ ${formatBRL(result.debited_now)}.`
+          : `Sincronizado com a Meta! Gasto hoje: R$ ${formatBRL(result.today_spend)}.`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Erro ao sincronizar gasto.' });
   }
 });
 
@@ -10757,8 +10916,8 @@ app.post('/api/ads/managed/config', auth, async (req, res) => {
 
 app.post('/api/ads/managed/start', auth, async (req, res) => {
   try {
-    if (!META_SYSTEM_USER_TOKEN || !META_TEMPLATE_ADSET_ID) {
-      return res.status(400).json({ error: 'Integração Meta Ads Master ainda não configurada no servidor.' });
+    if (!META_SYSTEM_USER_TOKEN) {
+      return res.status(400).json({ error: 'META_SYSTEM_USER_TOKEN ainda não configurado no servidor.' });
     }
 
     const [resellerRes, campRes] = await Promise.all([
@@ -10779,17 +10938,20 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
     }
 
     const minNeeded = budget + META_ADS_MIN_RESERVE;
-    if (!isVipReseller(reseller) && Number(reseller.wallet_balance || 0) < minNeeded) {
+    if (Number(reseller.wallet_balance || 0) < minNeeded) {
       return res.status(400).json({
         error: `Saldo insuficiente. Para rodar R$ ${formatBRL(budget)}/dia, tenha pelo menos R$ ${formatBRL(minNeeded)} na carteira (inclui R$ ${formatBRL(META_ADS_MIN_RESERVE)} de reserva para o bot responder os leads).`,
       });
     }
 
     const budgetCents = Math.round(budget * 100);
-    let adsetId = camp.adset_id || '';
+    let adsetId = String(camp.meta_adset_id || camp.adset_id || '').trim();
     let adId = camp.ad_id || '';
 
     if (!adsetId) {
+      if (!META_TEMPLATE_ADSET_ID) {
+        return res.status(400).json({ error: 'Nenhum conjunto vinculado e META_TEMPLATE_ADSET_ID não configurado.' });
+      }
       const copyRes = await metaGraphRequest(`${META_TEMPLATE_ADSET_ID}/copies`, 'POST', {
         deep_copy: true,
         rename_options: {
@@ -10803,31 +10965,35 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
         });
       }
       adsetId = String(copyRes.data.copied_adset_id);
+    }
 
-      const updRes = await metaGraphRequest(adsetId, 'POST', {
-        daily_budget: budgetCents,
-        status: 'ACTIVE',
-      });
-      if (!updRes.ok) {
+    // Tenta ativar e atualizar orçamento no conjunto; se orçamento for CBO (na campanha), ativa o conjunto e tenta orçamento na campanha
+    const updRes = await metaGraphRequest(adsetId, 'POST', {
+      daily_budget: budgetCents,
+      status: 'ACTIVE',
+    });
+
+    if (!updRes.ok) {
+      const statusOnlyRes = await metaGraphRequest(adsetId, 'POST', { status: 'ACTIVE' });
+      if (!statusOnlyRes.ok) {
         return res.status(400).json({ error: `Erro ao ativar conjunto na Meta: ${updRes.error}` });
       }
-    } else {
-      const updRes = await metaGraphRequest(adsetId, 'POST', {
-        daily_budget: budgetCents,
-        status: 'ACTIVE',
-      });
-      if (!updRes.ok) {
-        return res.status(400).json({ error: `Erro ao reativar conjunto na Meta: ${updRes.error}` });
+      if (camp.meta_campaign_id) {
+        await metaGraphRequest(String(camp.meta_campaign_id).trim(), 'POST', {
+          daily_budget: budgetCents,
+          status: 'ACTIVE',
+        }).catch(() => {});
       }
     }
 
     await pool.query(
       `INSERT INTO reseller_ads_campaigns
-         (reseller_id, ads_whatsapp, adset_id, ad_id, daily_budget, status, last_billed_date, updated_at)
-       VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, NOW())
+         (reseller_id, ads_whatsapp, adset_id, meta_adset_id, ad_id, daily_budget, status, last_billed_date, updated_at)
+       VALUES ($1, $2, $3, $3, $4, $5, 'ACTIVE', $6, NOW())
        ON CONFLICT (reseller_id) DO UPDATE SET
          ads_whatsapp = EXCLUDED.ads_whatsapp,
          adset_id = EXCLUDED.adset_id,
+         meta_adset_id = EXCLUDED.meta_adset_id,
          ad_id = COALESCE(EXCLUDED.ad_id, reseller_ads_campaigns.ad_id),
          daily_budget = EXCLUDED.daily_budget,
          status = 'ACTIVE',
@@ -10835,13 +11001,16 @@ app.post('/api/ads/managed/start', auth, async (req, res) => {
       [req.user.id, cleanWhats, adsetId, adId || null, budget, getTodayBrKey()]
     );
 
+    // Já sincroniza o gasto imediatamente após ativar/atualizar
+    await syncSingleResellerAdsBilling(req.user.id).catch(() => {});
+
     res.json({
       success: true,
       status: 'ACTIVE',
       adset_id: adsetId,
       daily_budget: budget,
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
-      message: `Anúncio ativado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
+      message: `Anúncio ativo e sincronizado! Orçamento: R$ ${formatBRL(budget)}/dia (cobrança: gasto real + 15%).`,
     });
   } catch (err) {
     console.error('❌ [POST /api/ads/managed/start]:', err.message);
@@ -10853,11 +11022,15 @@ app.post('/api/ads/managed/pause', auth, async (req, res) => {
   try {
     const campRes = await pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]);
     const camp = campRes.rows[0];
-    if (!camp?.adset_id) {
+    const targetId = String(camp?.meta_adset_id || camp?.adset_id || '').trim();
+    if (!targetId) {
       return res.status(400).json({ error: 'Nenhuma campanha ativa encontrada.' });
     }
 
-    const pauseRes = await metaGraphRequest(camp.adset_id, 'POST', { status: 'PAUSED' });
+    // Faz uma última apuração de gasto antes de pausar
+    await syncSingleResellerAdsBilling(req.user.id).catch(() => {});
+
+    const pauseRes = await metaGraphRequest(targetId, 'POST', { status: 'PAUSED' });
     if (!pauseRes.ok) {
       return res.status(400).json({ error: `Meta recusou pausar: ${pauseRes.error}` });
     }
@@ -10880,86 +11053,17 @@ async function runManagedAdsBilling() {
   managedAdsBillingRunning = true;
 
   try {
-    const todayKey = getTodayBrKey();
     const { rows } = await pool.query(`
-      SELECT c.*, r.wallet_balance, r.support_whatsapp, r.alerts_whatsapp, r.bot_name, r.natv_api_key, r.gestor_token
-      FROM reseller_ads_campaigns c
-      JOIN resellers r ON r.id = c.reseller_id
-      WHERE c.status = 'ACTIVE'
-        AND c.adset_id IS NOT NULL
-        AND TRIM(c.adset_id) <> ''
+      SELECT reseller_id
+      FROM reseller_ads_campaigns
+      WHERE status = 'ACTIVE'
+        AND COALESCE(NULLIF(meta_adset_id, ''), NULLIF(adset_id, ''), NULLIF(meta_campaign_id, '')) IS NOT NULL
     `);
 
     for (const row of rows) {
-      try {
-        const insRes = await metaGraphRequest(
-          `${row.adset_id}/insights?fields=spend&date_preset=today`,
-          'GET'
-        );
-        if (!insRes.ok) continue;
-
-        const currentSpend = Number(insRes.data?.data?.[0]?.spend || 0);
-        const prevDate = row.last_billed_date || todayKey;
-        const prevSpend = prevDate === todayKey ? Number(row.last_billed_spend || 0) : 0;
-        const deltaSpend = Number((currentSpend - prevSpend).toFixed(2));
-
-        let currentWallet = Number(row.wallet_balance || 0);
-
-        if (deltaSpend >= 0.05) {
-          const chargeAmount = Number((deltaSpend * META_ADS_FEE_MULTIPLIER).toFixed(2));
-          if (!isVipReseller(row)) {
-            await debitWallet(
-              row.reseller_id,
-              chargeAmount,
-              'ads',
-              `Consumo Ads (Meta R$ ${formatBRL(deltaSpend)} + 15%)`
-            );
-            currentWallet = Math.max(0, currentWallet - chargeAmount);
-          }
-
-          await pool.query(
-            `UPDATE reseller_ads_campaigns
-             SET last_billed_date = $1,
-                 last_billed_spend = $2,
-                 total_billed = COALESCE(total_billed, 0) + $3,
-                 updated_at = NOW()
-             WHERE reseller_id = $4`,
-            [todayKey, currentSpend, chargeAmount, row.reseller_id]
-          );
-          console.log(
-            `💸 [ADS BILLING] Revenda ${String(row.reseller_id).slice(0, 8)} | Gasto Meta: R$ ${formatBRL(deltaSpend)} | Debitado (+15%): R$ ${formatBRL(chargeAmount)} | Saldo restante: R$ ${formatBRL(currentWallet)}`
-          );
-        } else if (prevDate !== todayKey) {
-          await pool.query(
-            `UPDATE reseller_ads_campaigns SET last_billed_date = $1, last_billed_spend = 0, updated_at = NOW() WHERE reseller_id = $2`,
-            [todayKey, row.reseller_id]
-          );
-        }
-
-        if (!isVipReseller(row) && currentWallet <= META_ADS_MIN_RESERVE) {
-          await metaGraphRequest(row.adset_id, 'POST', { status: 'PAUSED' });
-          await pool.query(
-            `UPDATE reseller_ads_campaigns SET status = 'PAUSED_NO_BALANCE', updated_at = NOW() WHERE reseller_id = $1`,
-            [row.reseller_id]
-          );
-          console.warn(`⏸️ [ADS PAUSADO] Revenda ${String(row.reseller_id).slice(0, 8)} pausada por saldo baixo (R$ ${formatBRL(currentWallet)}).`);
-
-          const notifyPhone = getResellerAlertsPhone(row) || (() => {
-            const d = String(row.ads_whatsapp || '').replace(/\D/g, '');
-            return d.length >= 10 ? (d.length <= 11 ? `55${d}` : d) : '';
-          })();
-          if (notifyPhone) {
-            const instName = await resolveSalesInstanceName(row.reseller_id, null);
-            const alertMsg =
-              `⏸️ *Anúncio Pausado por Saldo Baixo*\n\n` +
-              `Seu saldo na carteira chegou a *R$ ${formatBRL(currentWallet)}* (reserva de segurança para o ${row.bot_name || 'bot'} continuar respondendo seus clientes).\n\n` +
-              `Recarregue sua carteira no painel e clique em *Ativar Anúncio* novamente para voltar a receber leads! 🚀`;
-            await sendWhatsAppText(instName, notifyPhone, alertMsg).catch(() => {});
-          }
-        }
-      } catch (itemErr) {
-        console.error(`❌ [ADS BILLING ITEM ${row.reseller_id}]:`, itemErr.message);
-      }
+      await syncSingleResellerAdsBilling(row.reseller_id).catch((err) => {
+        console.error(`❌ [ADS BILLING ITEM ${row.reseller_id}]:`, err.message);
+      });
       await new Promise((r) => setTimeout(r, 1000));
     }
   } catch (err) {
@@ -10969,9 +11073,10 @@ async function runManagedAdsBilling() {
   }
 }
 
+setTimeout(runManagedAdsBilling, 15 * 1000);
 setInterval(runManagedAdsBilling, 15 * 60 * 1000);
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
 
 
