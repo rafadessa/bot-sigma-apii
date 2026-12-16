@@ -9083,6 +9083,26 @@ app.post('/api/admin/ads/link-campaign', async (req, res) => {
   }
 });
 
+app.post('/admin-secreto/set-panel', async (req, res) => {
+  const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
+  const providedKey = String(req.query.key || req.body?.key || '').trim();
+  if (providedKey !== secretKey) return res.status(403).json({ error: 'Acesso negado' });
+
+  const { reseller_id, panel } = req.body || {};
+  if (!reseller_id || !['LIFE', 'SLIM'].includes(panel)) {
+    return res.status(400).json({ error: 'Dados inválidos.' });
+  }
+
+  const host = panel === 'LIFE' ? 'http://bsinxx.cc' : 'http://plus.lat';
+  const sigmaUrl = panel === 'LIFE' ? 'https://life.sigma.vin' : null;
+
+  await pool.query(
+    'UPDATE resellers SET hd_player_host = $1, sigma_base_url = $2 WHERE id = $3',
+    [host, sigmaUrl, reseller_id]
+  );
+  res.json({ ok: true, message: `Painel travado em ${panel}!` });
+});
+
 app.get('/admin-secreto', async (req, res) => {
   const secretKey = (process.env.ADMIN_SECRET_KEY || 'jose_master_2026').trim();
   const providedKey = String(req.query.key || '').trim();
