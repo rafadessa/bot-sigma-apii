@@ -10639,6 +10639,21 @@ async function initManagedAdsTable() {
       ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
     `);
+    // Visitas à página ponte: permite comparar cliques no anúncio, visitas e conversas iniciadas.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS bridge_visits (
+        id BIGSERIAL PRIMARY KEY,
+        reseller_id UUID NOT NULL,
+        visited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        user_agent TEXT,
+        is_mobile BOOLEAN DEFAULT FALSE,
+        referer TEXT
+      );
+    `);
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_bridge_visits_reseller_time
+      ON bridge_visits (reseller_id, visited_at DESC);
+    `);
     console.log('✅ Tabela reseller_ads_campaigns verificada com sucesso.');
   } catch (err) {
     console.error('❌ [INIT MANAGED ADS]:', err.message);
@@ -10810,7 +10825,30 @@ async function syncSingleResellerAdsBilling(resellerId) {
   };
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function bridgeMessagePage(title, text) {
+  return `<html><body style="background:#0b0f14;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;padding:20px"><div><h3 style="margin:0 0 8px">${title}</h3><p style="color:#9ca3af;font-size:14px;margin:0">${text}</p></div></body></html>`;
+}
+
 app.get('/ir/:resellerId', async (req, res) => {
+  const rawId = String(req.params.resellerId || '');
+  // O ID pode chegar com espaços ou caracteres invisíveis (link colado com quebra de linha no anúncio).
+  let resellerId = rawId;
+  try {
+    resellerId = decodeURIComponent(rawId);
+  } catch {
+    resellerId = rawId;
+  }
+  resellerId = resellerId.replace(/[\s\u200B-\u200D\uFEFF]/g, '');
+
+  if (!UUID_RE.test(resellerId)) {
+    console.warn(`⚠️ [GET /ir/:resellerId] ID de revenda inválido na URL: "${rawId}"`);
+    return res
+      .status(404)
+      .send(bridgeMessagePage('Link do anúncio inválido', 'Confira o endereço cadastrado no anúncio.'));
+  }
+
   try {
     const r = await pool.query(
       `SELECT r.name, r.bot_name, r.support_whatsapp, c.ads_whatsapp
@@ -10818,20 +10856,36 @@ app.get('/ir/:resellerId', async (req, res) => {
        LEFT JOIN reseller_ads_campaigns c ON c.reseller_id = r.id
        WHERE r.id = $1
        LIMIT 1`,
-      [req.params.resellerId]
+      [resellerId]
     );
     const row = r.rows[0];
     const rawPhone = row?.ads_whatsapp || row?.support_whatsapp || '';
     const digits = String(rawPhone).replace(/\D/g, '');
     if (digits.length < 10) {
+      console.warn(`⚠️ [GET /ir/:resellerId] Revenda ${resellerId} sem WhatsApp de vendas cadastrado.`);
       return res
         .status(404)
-        .send('<html><body style="background:#0b0f14;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh"><h3>Atendimento temporariamente indisponível.</h3></body></html>');
+        .send(bridgeMessagePage('Atendimento temporariamente indisponível', 'Tente novamente em instantes.'));
     }
 
     const phone = digits.length <= 11 ? `55${digits}` : digits;
     const msg = encodeURIComponent('Olá! Vim pelo anúncio e quero fazer o teste grátis.');
     const waUrl = `https://wa.me/${phone}?text=${msg}`;
+
+    // Registra a visita sem atrasar a página: serve para comparar cliques, visitas e conversas.
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 500);
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(userAgent);
+    // Robôs (rastreadores do Meta, pré-visualização de links) não contam como visita.
+    const isBot = /bot|crawler|spider|facebookexternalhit|whatsapp|preview|headless/i.test(userAgent);
+    if (!isBot) {
+      pool
+        .query(
+          `INSERT INTO bridge_visits (reseller_id, user_agent, is_mobile, referer)
+           VALUES ($1, $2, $3, $4)`,
+          [resellerId, userAgent, isMobile, String(req.headers.referer || '').slice(0, 500)],
+        )
+        .catch((err) => console.warn('⚠️ [BRIDGE] Falha ao registrar visita:', err.message));
+    }
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
@@ -10866,12 +10920,36 @@ app.get('/ir/:resellerId', async (req, res) => {
     <p style="color:#9ca3af;font-size:14px;margin:0">Aguarde um segundo ou toque no botão abaixo para iniciar seu teste grátis.</p>
     <a class="btn" href="${waUrl}">Abrir WhatsApp Agora</a>
   </div>
-  <script>setTimeout(() => { window.location.href = "${waUrl}"; }, 900);</script>
+  <script>
+    (function () {
+      var target = ${JSON.stringify(waUrl)};
+      var gone = false;
+      function go() {
+        if (gone) return;
+        gone = true;
+        // replace: a página ponte não fica no histórico, então o "voltar" não a abre de novo.
+        window.location.replace(target);
+      }
+      if (!window.fbq) return setTimeout(go, 300);
+      // Com Pixel: redireciona assim que ele termina de carregar (e envia o Contact),
+      // ou após no máximo 800 ms, para não perder quem está esperando.
+      var waited = 0;
+      (function waitPixel() {
+        if (gone) return;
+        if (window.fbq.callMethod) return setTimeout(go, 120);
+        if (waited >= 800) return go();
+        waited += 50;
+        setTimeout(waitPixel, 50);
+      })();
+    })();
+  </script>
 </body>
 </html>`);
   } catch (err) {
-    console.error('❌ [GET /ir/:resellerId]:', err.message);
-    res.status(500).send('Erro ao redirecionar.');
+    console.error(`❌ [GET /ir/:resellerId] id=${resellerId}:`, err.message);
+    res
+      .status(500)
+      .send(bridgeMessagePage('Não foi possível abrir o atendimento', 'Tente novamente em instantes.'));
   }
 });
 
@@ -10888,13 +10966,25 @@ app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) 
       }
     }
 
-    const [resellerRes, campRes] = await Promise.all([
+    const [resellerRes, campRes, visitsRes] = await Promise.all([
       pool.query('SELECT id, name, wallet_balance, support_whatsapp, natv_api_key, gestor_token FROM resellers WHERE id = $1', [req.user.id]),
       pool.query('SELECT * FROM reseller_ads_campaigns WHERE reseller_id = $1', [req.user.id]),
+      // Visitas à página ponte no dia de hoje (horário de Brasília).
+      pool
+        .query(
+          `SELECT COUNT(*)::int AS total,
+                  COUNT(*) FILTER (WHERE is_mobile)::int AS mobile
+           FROM bridge_visits
+           WHERE reseller_id = $1
+             AND visited_at >= date_trunc('day', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo'`,
+          [req.user.id],
+        )
+        .catch(() => ({ rows: [{ total: 0, mobile: 0 }] })),
     ]);
     const reseller = resellerRes.rows[0] || {};
     const camp = campRes.rows[0] || {};
     const isVip = isVipReseller(reseller);
+    const visits = visitsRes.rows[0] || { total: 0, mobile: 0 };
 
     res.json({
       configured_on_server: Boolean(META_SYSTEM_USER_TOKEN),
@@ -10903,6 +10993,8 @@ app.get(['/api/ads/managed', '/api/ads/managed/status'], auth, async (req, res) 
       bridge_url: `${BASE_URL}/ir/${req.user.id}`,
       is_vip: isVip,
       unlimited: isVip,
+      bridge_visits_today: Number(visits.total || 0),
+      bridge_visits_mobile_today: Number(visits.mobile || 0),
       // VIP ilimitado: o painel nunca deve exibir "saldo insuficiente" para esta revenda
       wallet_balance: isVip ? Math.max(Number(reseller.wallet_balance || 0), 500) : Number(reseller.wallet_balance || 0),
       ads_whatsapp: camp.ads_whatsapp || reseller.support_whatsapp || '',
