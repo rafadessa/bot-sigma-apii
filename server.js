@@ -11350,6 +11350,524 @@ async function runManagedAdsBilling() {
 setTimeout(runManagedAdsBilling, 15 * 1000);
 setInterval(runManagedAdsBilling, 15 * 60 * 1000);
 
+// ============================================================================
+// MÓDULO SITE SERGIOTV (CONFIG CMS + TRACKING DE CLIQUES + GERADOR DE TESTE)
+// - GET  /api/sergiotv/config        (público — entrega vídeos/textos salvos no admin)
+// - GET  /api/sergiotv/admin/config  (protegido — config + cliques + funil + leads)
+// - POST /api/sergiotv/admin/config  (protegido — salva vídeos/textos/config)
+// - POST /api/sergiotv/track         (público — registra cada clique/etapa)
+// - POST /api/sergiotv/test          (público — cria lead e gera teste real)
+// ============================================================================
+
+const SERGIOTV_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sergiotvIpHits = new Map();
+
+async function initSergioTvTables() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS sergiotv_config (
+        id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS sergiotv_events (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        session_id TEXT,
+        event_type TEXT NOT NULL,
+        device_id TEXT,
+        device_tier TEXT,
+        app_name TEXT,
+        step TEXT,
+        meta JSONB DEFAULT '{}'::jsonb,
+        ip_hash TEXT,
+        user_agent TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_sergiotv_events_created ON sergiotv_events (created_at DESC);`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_sergiotv_events_type ON sergiotv_events (event_type, created_at DESC);`);
+    console.log('✅ Tabelas sergiotv_config e sergiotv_events verificadas.');
+  } catch (err) {
+    console.error('❌ [INIT SERGIOTV TABLES]:', err.message);
+  }
+}
+
+initSergioTvTables();
+
+function isSergioTvAdminAuthorized(req) {
+  const expected = (
+    process.env.SERGIOTV_ADMIN_KEY ||
+    process.env.ADMIN_SECRET_KEY ||
+    'sergiotv2026'
+  ).trim();
+  const provided = String(
+    req.header('x-admin-key') ||
+      req.query?.key ||
+      req.body?.admin_key ||
+      req.body?.key ||
+      ''
+  ).trim();
+
+  if (!expected || !provided) return false;
+  const bufA = Buffer.from(expected, 'utf8');
+  const bufB = Buffer.from(provided, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getSergioTvIpHash(req) {
+  const rawIp =
+    String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+    req.socket?.remoteAddress ||
+    '';
+  if (!rawIp) return '';
+  return crypto.createHash('sha256').update(rawIp).digest('hex').slice(0, 24);
+}
+
+function checkSergioTvRateLimit(ipHash, maxPerHour = 5) {
+  if (!ipHash) return true;
+  const now = Date.now();
+  const windowMs = 60 * 60 * 1000;
+  const hits = (sergiotvIpHits.get(ipHash) || []).filter((ts) => now - ts < windowMs);
+  sergiotvIpHits.set(ipHash, hits);
+  return hits.length < maxPerHour;
+}
+
+function recordSergioTvIpHit(ipHash) {
+  if (!ipHash) return;
+  const now = Date.now();
+  const windowMs = 60 * 60 * 1000;
+  const hits = (sergiotvIpHits.get(ipHash) || []).filter((ts) => now - ts < windowMs);
+  hits.push(now);
+  sergiotvIpHits.set(ipHash, hits);
+  if (sergiotvIpHits.size > 2000) {
+    const oldestKey = sergiotvIpHits.keys().next().value;
+    sergiotvIpHits.delete(oldestKey);
+  }
+}
+
+async function getSergioTvStoredConfig() {
+  const r = await pool.query('SELECT config_json, updated_at FROM sergiotv_config WHERE id = 1');
+  return {
+    config: r.rows[0]?.config_json && typeof r.rows[0].config_json === 'object' ? r.rows[0].config_json : {},
+    updated_at: r.rows[0]?.updated_at || null,
+  };
+}
+
+function stripSensitiveSergioTvConfig(cfg) {
+  const clone = { ...(cfg || {}) };
+  delete clone.admin_key;
+  delete clone.key;
+  delete clone.reseller_id;
+  delete clone.sigma_token;
+  delete clone.notifique_token;
+  delete clone.api_key;
+  return clone;
+}
+
+async function resolveSergioTvReseller(storedConfig = {}) {
+  const envId = String(process.env.SERGIOTV_RESELLER_ID || '').trim();
+  const cfgId = String(storedConfig?.reseller_id || '').trim();
+
+  for (const candidate of [envId, cfgId]) {
+    if (candidate && SERGIOTV_UUID_RE.test(candidate)) {
+      const r = await pool.query('SELECT * FROM resellers WHERE id = $1 LIMIT 1', [candidate]);
+      if (r.rows[0]) return r.rows[0];
+    }
+  }
+
+  const fallback = await pool.query(
+    `SELECT * FROM resellers
+     WHERE LOWER(COALESCE(name, '')) LIKE '%plus%'
+     ORDER BY updated_at DESC NULLS LAST
+     LIMIT 1`
+  );
+  return fallback.rows[0] || null;
+}
+
+// 1A. Config pública (sem expor tokens ou reseller_id)
+app.get('/api/sergiotv/config', async (req, res) => {
+  try {
+    const { config, updated_at } = await getSergioTvStoredConfig();
+    res.json({
+      ok: true,
+      config: stripSensitiveSergioTvConfig(config),
+      updated_at,
+    });
+  } catch (err) {
+    console.error('❌ [GET /api/sergiotv/config]:', err.message);
+    res.status(500).json({ ok: false, error: 'Erro ao carregar configurações do site.' });
+  }
+});
+
+// 1B. Painel Admin Secreto — leitura de config + estatísticas de cliques + leads gerados
+app.get('/api/sergiotv/admin/config', async (req, res) => {
+  if (!isSergioTvAdminAuthorized(req)) {
+    return res.status(403).json({ ok: false, error: 'Chave de admin inválida ou ausente.' });
+  }
+
+  try {
+    const [stored, statsRes, byDeviceRes, byTierRes, recentRes, leadsRes] = await Promise.all([
+      getSergioTvStoredConfig(),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_events,
+          COUNT(*) FILTER (WHERE event_type IN ('page_view', 'pageview', 'visit'))::int AS page_views,
+          COUNT(*) FILTER (WHERE event_type IN ('device_click', 'select_device', 'tv_click'))::int AS device_clicks,
+          COUNT(*) FILTER (WHERE event_type IN ('video_play', 'play_video', 'main_video_play'))::int AS video_plays,
+          COUNT(*) FILTER (WHERE event_type IN ('test_click', 'open_test', 'generate_test_click'))::int AS test_clicks,
+          COUNT(*) FILTER (WHERE event_type = 'test_created')::int AS tests_created,
+          COUNT(*) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')::int AS today_events,
+          COUNT(DISTINCT NULLIF(session_id, ''))::int AS unique_sessions
+        FROM sergiotv_events
+      `),
+      pool.query(`
+        SELECT COALESCE(NULLIF(device_id, ''), 'geral') AS device_id, COUNT(*)::int AS clicks
+        FROM sergiotv_events
+        WHERE device_id IS NOT NULL AND TRIM(device_id) <> ''
+        GROUP BY COALESCE(NULLIF(device_id, ''), 'geral')
+        ORDER BY clicks DESC
+        LIMIT 20
+      `),
+      pool.query(`
+        SELECT COALESCE(NULLIF(device_tier, ''), 'indefinido') AS device_tier, COUNT(*)::int AS clicks
+        FROM sergiotv_events
+        WHERE device_tier IS NOT NULL AND TRIM(device_tier) <> ''
+        GROUP BY COALESCE(NULLIF(device_tier, ''), 'indefinido')
+        ORDER BY clicks DESC
+      `),
+      pool.query(`
+        SELECT id, session_id, event_type, device_id, device_tier, app_name, step, meta, created_at
+        FROM sergiotv_events
+        ORDER BY created_at DESC
+        LIMIT 100
+      `),
+      pool.query(`
+        SELECT id, meta, device_id, device_tier, app_name, created_at
+        FROM sergiotv_events
+        WHERE event_type = 'test_created'
+        ORDER BY created_at DESC
+        LIMIT 100
+      `),
+    ]);
+
+    const reseller = await resolveSergioTvReseller(stored.config);
+
+    res.json({
+      ok: true,
+      config: stored.config,
+      updated_at: stored.updated_at,
+      reseller: reseller
+        ? {
+            id: reseller.id,
+            name: reseller.name,
+            email: reseller.email,
+            panel: isLifeSigmaReseller(reseller) ? 'LIFE' : 'SLIM',
+            host: getResellerHdPlayerHost(reseller),
+            trial_hours: getTrialHoursForReseller(reseller),
+            provider: isNotifiqueReseller(reseller)
+              ? 'notifique'
+              : getSigmaTokenForReseller(reseller)
+                ? 'sigma'
+                : 'none',
+            is_vip: isVipReseller(reseller),
+          }
+        : null,
+      stats: statsRes.rows[0] || {},
+      by_device: byDeviceRes.rows,
+      by_tier: byTierRes.rows,
+      recent_events: recentRes.rows,
+      leads: leadsRes.rows.map((row) => ({
+        id: row.id,
+        created_at: row.created_at,
+        device_id: row.device_id || '',
+        device_tier: row.device_tier || '',
+        app_name: row.app_name || '',
+        ...(row.meta && typeof row.meta === 'object' ? row.meta : {}),
+      })),
+    });
+  } catch (err) {
+    console.error('❌ [GET /api/sergiotv/admin/config]:', err.message);
+    res.status(500).json({ ok: false, error: 'Erro ao carregar dados do admin SERGIOTV.' });
+  }
+});
+
+// 1C. Painel Admin Secreto — salvar vídeos, textos e configurações
+app.post('/api/sergiotv/admin/config', async (req, res) => {
+  if (!isSergioTvAdminAuthorized(req)) {
+    return res.status(403).json({ ok: false, error: 'Chave de admin inválida ou ausente.' });
+  }
+
+  try {
+    const incoming =
+      req.body?.config && typeof req.body.config === 'object'
+        ? req.body.config
+        : req.body && typeof req.body === 'object'
+          ? req.body
+          : null;
+
+    if (!incoming) {
+      return res.status(400).json({ ok: false, error: 'JSON de configuração inválido.' });
+    }
+
+    const cleanIncoming = { ...incoming };
+    delete cleanIncoming.admin_key;
+    delete cleanIncoming.key;
+    delete cleanIncoming.sigma_token;
+    delete cleanIncoming.notifique_token;
+
+    if (cleanIncoming.reseller_id && !SERGIOTV_UUID_RE.test(String(cleanIncoming.reseller_id).trim())) {
+      return res.status(400).json({ ok: false, error: 'reseller_id inválido (use o UUID da revenda).' });
+    }
+
+    const current = await getSergioTvStoredConfig();
+    const merged = { ...current.config, ...cleanIncoming };
+
+    await pool.query(
+      `INSERT INTO sergiotv_config (id, config_json, updated_at)
+       VALUES (1, $1::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         config_json = $1::jsonb,
+         updated_at = NOW()`,
+      [JSON.stringify(merged)]
+    );
+
+    res.json({ ok: true, success: true, config: merged });
+  } catch (err) {
+    console.error('❌ [POST /api/sergiotv/admin/config]:', err.message);
+    res.status(500).json({ ok: false, error: 'Erro ao salvar configurações do SERGIOTV.' });
+  }
+});
+
+// 2. Registro de cliques e eventos do site
+app.post('/api/sergiotv/track', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const eventType = String(body.event_type || body.event || body.type || body.action || '').trim().slice(0, 80);
+    if (!eventType) {
+      return res.status(400).json({ ok: false, error: 'event_type obrigatório.' });
+    }
+
+    const sessionId = String(body.session_id || body.sessionId || '').trim().slice(0, 120) || null;
+    const deviceId = String(body.device_id || body.device || body.tv || '').trim().slice(0, 80) || null;
+    const deviceTier = String(body.device_tier || body.tier || body.version || body.model_type || '').trim().slice(0, 40) || null;
+    const appName = String(body.app_name || body.app || '').trim().slice(0, 80) || null;
+    const step = String(body.step || body.section || '').trim().slice(0, 80) || null;
+
+    const rawMeta = body.meta && typeof body.meta === 'object' ? body.meta : {};
+    const safeMeta = JSON.stringify(rawMeta).length <= 4000 ? rawMeta : {};
+
+    await pool.query(
+      `INSERT INTO sergiotv_events
+         (session_id, event_type, device_id, device_tier, app_name, step, meta, ip_hash, user_agent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)`,
+      [
+        sessionId,
+        eventType,
+        deviceId,
+        deviceTier,
+        appName,
+        step,
+        JSON.stringify(safeMeta),
+        getSergioTvIpHash(req) || null,
+        String(req.headers['user-agent'] || '').slice(0, 240) || null,
+      ]
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('❌ [POST /api/sergiotv/track]:', err.message);
+    res.status(500).json({ ok: false, error: 'Erro ao registrar evento.' });
+  }
+});
+
+// 3. Geração de teste real conectado ao painel do plus tv (Notifique ou Sigma)
+app.post('/api/sergiotv/test', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const cleanName = String(body.name || body.nome || 'Cliente SERGIOTV').trim().slice(0, 80) || 'Cliente SERGIOTV';
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const rawPhone = String(body.phone || body.whatsapp || body.telefone || '').trim();
+    const cleanWhats = getCleanBrazilWhats(rawPhone);
+    const appName = String(body.app_name || body.app || 'ZUXO PLAYER').trim().slice(0, 80);
+    const deviceId = String(body.device_id || body.device || body.tv || '').trim().slice(0, 80) || null;
+    const deviceTier = String(body.device_tier || body.tier || body.version || '').trim().slice(0, 40) || null;
+    const sessionId = String(body.session_id || body.sessionId || '').trim().slice(0, 120) || null;
+
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Informe um e-mail válido para liberar o seu teste grátis.',
+      });
+    }
+    if (!cleanWhats) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Informe seu WhatsApp com DDD (ex: 51999998888).',
+      });
+    }
+
+    const { config: storedConfig } = await getSergioTvStoredConfig();
+    const reseller = await resolveSergioTvReseller(storedConfig);
+    if (!reseller) {
+      return res.status(500).json({
+        ok: false,
+        error: 'Conta da revenda SERGIOTV não localizada. Defina SERGIOTV_RESELLER_ID no EasyPanel.',
+      });
+    }
+    if (!getSigmaTokenForReseller(reseller) && !isNotifiqueReseller(reseller)) {
+      return res.status(500).json({
+        ok: false,
+        error: 'A revenda vinculada não possui Token Sigma nem Chave Notifique configurada.',
+      });
+    }
+
+    const phoneJid = `${cleanWhats}@s.whatsapp.net`;
+    const cleanPhone10 = cleanWhats.slice(-10);
+    const salesInstance = await resolveSalesInstanceName(reseller.id, null);
+
+    const existingRes = await pool.query(
+      `SELECT * FROM leads
+       WHERE reseller_id = $1
+         AND COALESCE(instance_name, '') NOT LIKE 'sigma_sup_%'
+         AND (
+           phone = $2
+           OR ($3 <> '' AND phone NOT LIKE '%@lid' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $3)
+           OR LOWER(COALESCE(email, '')) = $4
+         )
+       ORDER BY last_interaction DESC NULLS LAST
+       LIMIT 1`,
+      [reseller.id, phoneJid, cleanPhone10, cleanEmail]
+    );
+
+    let lead = existingRes.rows[0] || null;
+    const trialHours = getTrialHoursForReseller(reseller);
+    const existingAgeMin = lead?.test_created_at
+      ? (Date.now() - new Date(lead.test_created_at).getTime()) / 60000
+      : Infinity;
+    const hasReusableTest = Boolean(
+      lead?.natv_username &&
+      lead?.natv_password &&
+      Number.isFinite(existingAgeMin) &&
+      existingAgeMin >= 0 &&
+      existingAgeMin < trialHours * 60
+    );
+
+    const ipHash = getSergioTvIpHash(req);
+    if (!hasReusableTest && !checkSergioTvRateLimit(ipHash, 5)) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Limite de testes por hora atingido neste dispositivo. Aguarde um pouco ou chame no WhatsApp.',
+      });
+    }
+
+    if (!lead) {
+      const ins = await pool.query(
+        `INSERT INTO leads (reseller_id, phone, name, email, chosen_app, last_message, instance_name, last_client_message_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+         RETURNING *`,
+        [
+          reseller.id,
+          phoneJid,
+          cleanName,
+          cleanEmail,
+          appName,
+          `[Site SERGIOTV] Solicitou teste (${deviceId || 'aparelho'} / ${appName})`,
+          salesInstance,
+        ]
+      );
+      lead = ins.rows[0];
+    } else {
+      await pool.query(
+        `UPDATE leads
+         SET name = COALESCE(NULLIF($1, ''), name),
+             email = $2,
+             chosen_app = COALESCE(NULLIF($3, ''), chosen_app),
+             last_interaction = now(),
+             archived = false
+         WHERE id = $4`,
+        [cleanName, cleanEmail, appName, lead.id]
+      );
+      lead.name = cleanName || lead.name;
+      lead.email = cleanEmail;
+      if (appName) lead.chosen_app = appName;
+    }
+
+    const testRes = await createNatvTestForLead(reseller, lead, cleanEmail, false);
+    if (!testRes.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: testRes.error || 'Não foi possível gerar o teste agora.',
+      });
+    }
+
+    if (!testRes.reused) {
+      recordSergioTvIpHit(ipHash);
+    }
+
+    const isLife = isLifeSigmaReseller(reseller);
+    const resolvedHost = getResellerHdPlayerHost(reseller) || testRes.dominio || (isLife ? 'http://bsinxx.cc' : 'http://plus.lat');
+    const webplayerUrl = isLife ? 'http://blackweb.cc' : 'http://slim.webplayer.top';
+    const formattedMessage = formatRealTestMessage(reseller, lead, {
+      ...testRes,
+      dominio: resolvedHost,
+    });
+
+    pool.query(
+      `INSERT INTO sergiotv_events
+         (session_id, event_type, device_id, device_tier, app_name, step, meta, ip_hash, user_agent)
+       VALUES ($1, 'test_created', $2, $3, $4, 'test_done', $5::jsonb, $6, $7)`,
+      [
+        sessionId,
+        deviceId,
+        deviceTier,
+        appName,
+        JSON.stringify({
+          lead_id: lead.id,
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanWhats,
+          username: testRes.usuario,
+          reused: Boolean(testRes.reused),
+        }),
+        ipHash || null,
+        String(req.headers['user-agent'] || '').slice(0, 240) || null,
+      ]
+    ).catch(() => {});
+
+    if (storedConfig.send_whatsapp_on_test !== false && !testRes.reused && salesInstance) {
+      sendWhatsAppReliable(salesInstance, phoneJid, formattedMessage, 'SERGIOTV SITE TESTE').catch(() => {});
+    }
+
+    res.json({
+      ok: true,
+      reused: Boolean(testRes.reused),
+      trial_hours: trialHours,
+      trial_label: getTrialLabelForReseller(reseller),
+      panel: isLife ? 'LIFE' : 'SLIM',
+      app_name: lead.chosen_app || appName,
+      usuario: testRes.usuario,
+      senha: testRes.senha || '',
+      dominio: resolvedHost,
+      username: testRes.usuario,
+      password: testRes.senha || '',
+      host: resolvedHost,
+      watch_hub_code: reseller.watch_hub_code || '',
+      webplayer_url: webplayerUrl,
+      needs_clouddy_setup: String(lead.chosen_app || appName).toUpperCase().includes('CLOUDDY'),
+      formatted_message: formattedMessage,
+    });
+  } catch (err) {
+    console.error('❌ [POST /api/sergiotv/test]:', err.message);
+    res.status(500).json({ ok: false, error: 'Erro interno ao gerar teste no SERGIOTV.' });
+  }
+});
+
+
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => console.log(`API do Sérgio (Sigma) rodando na porta ${PORT}`));
 
