@@ -3109,6 +3109,101 @@ function resolveAppVideoFile(tvBrand, appName, customMatch) {
   return '';
 }
 
+// Marca da TV citada no texto: vale a última citada.
+const TV_BRAND_RE =
+  /\b(samsung|lg|webos|roku|android|google\s*tv|tv\s*box|fire\s*stick|firestick|iphone|ipad|ios|philips|aoc|tcl|semp|toshiba|hisense|vidaa|sony|panasonic|multilaser|sharp)\b/gi;
+
+function detectTvBrandFromText(text) {
+  const matches = String(text || '').match(TV_BRAND_RE);
+  return matches && matches.length ? matches[matches.length - 1] : '';
+}
+
+// Descobre a TV do cliente: mensagem atual primeiro, depois o que ele já disse na conversa.
+function detectLeadTvBrand(clientText, history) {
+  const direct = detectTvBrandFromText(clientText);
+  if (direct) return direct;
+  for (let i = (Array.isArray(history) ? history : []).length - 1; i >= 0; i--) {
+    if (history[i]?.role !== 'user') continue;
+    const found = detectTvBrandFromText(history[i].content);
+    if (found) return found;
+  }
+  return '';
+}
+
+// "Não achei o Zuxo Player": o cliente procurou o app na loja e não encontrou.
+const ZUXO_NOT_FOUND_PATTERNS = [
+  /n[aã]o\s+(?:achei|encontrei|encontro|acho|consigo|consegui|conseguo|apareceu|aparece|tem|est[aá])\s+(?:baixar\s+|instalar\s+|achar\s+|encontrar\s+|abrir\s+)?(?:o\s+|a\s+|um\s+|uma\s+)?(?:app\s+|aplicativo\s+)?zuxo\b/i,
+  /\bzuxo\b(?:\s+player)?\s+n[aã]o\s+(?:aparece|apareceu|tem|existe|acho|achei|encontrei|consigo|consegui|est[aá])/i,
+];
+
+function isZuxoNotFoundMessage(text) {
+  const clean = String(text || '');
+  return /zuxo/i.test(clean) && ZUXO_NOT_FOUND_PATTERNS.some((re) => re.test(clean));
+}
+
+// Envia o material de um app para o cliente: logo, vídeo tutorial da TV e áudio.
+async function sendAppTutorialMedia({
+  instance,
+  remoteJid,
+  fallbackJid,
+  lead,
+  reseller,
+  appName,
+  tvBrand,
+  customMatch,
+  withAudio = true,
+}) {
+  const logoUrl = customMatch?.logo || APP_LOGOS[String(appName).toUpperCase()] || '';
+  const tvLabel = tvBrand ? ` na TV ${String(tvBrand).toUpperCase()}` : '';
+
+  let logoSent = false;
+  if (logoUrl) {
+    logoSent = await sendWhatsAppImage(
+      instance,
+      remoteJid,
+      logoUrl,
+      `Procura por esse ícone na loja: ${appName} 📺`,
+      fallbackJid
+    );
+    if (logoSent) {
+      await pool.query(`INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`, [
+        lead.id,
+        `[Logo enviado: ${appName}]`,
+      ]);
+    }
+  }
+
+  const videoFile = resolveAppVideoFile(tvBrand, appName, customMatch);
+  const isMediaStationX = String(appName).toUpperCase().includes('MEDIA STATION');
+  const videoCaption =
+    isMediaStationX && !isLifeSigmaReseller(reseller)
+      ? `👆 Siga esse vídeo passo a passo para instalar e configurar o ${appName}${tvLabel}!\n\nDepois de abrir, digite o link: msx-view.com`
+      : `👆 Veja esse vídeo curtinho de como instalar e configurar o ${appName}${tvLabel}!`;
+  const videoSent = await sendWhatsAppVideo(instance, remoteJid, videoFile, videoCaption, fallbackJid);
+  if (videoSent) {
+    await pool.query(`INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`, [
+      lead.id,
+      `[Vídeo tutorial enviado: ${videoFile}]`,
+    ]);
+  }
+
+  let audioFile = '';
+  let audioSent = false;
+  if (withAudio) {
+    const voice = getResellerFollowupSettings(reseller).audio_voice;
+    audioFile = resolveAppExplanationAudio(appName, voice);
+    audioSent = await sendWhatsAppAudio(instance, remoteJid, audioFile, fallbackJid);
+    if (audioSent) {
+      await pool.query(`INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`, [
+        lead.id,
+        `[Áudio explicativo enviado: ${audioFile}]`,
+      ]);
+    }
+  }
+
+  return { logoSent, videoFile, videoSent, audioFile, audioSent };
+}
+
 function resolveAppExplanationAudio(appName, voice = 'male') {
   const appSlug = normalizeAppSlug(appName);
   if (!appSlug) return '';
@@ -3270,12 +3365,14 @@ DADOS TÉCNICOS EXCLUSIVOS DO PAINEL SLIM:
 
 PASSO A PASSO DO ZUXO PLAYER E MEDIA STATION X (SAMSUNG, LG E ROKU):
 - Na *Samsung*, *LG* e *Roku*, a 1ª opção é sempre o *ZUXO PLAYER*.
+- REGRA OBRIGATÓRIA DO VÍDEO: SEMPRE que indicar o *ZUXO PLAYER* ao cliente, chame \`enviar_logo_app\` passando \`app_name: "ZUXO PLAYER"\` e o \`tv_brand\` do cliente (samsung, lg ou roku). Isso envia o vídeo tutorial do Zuxo Player da TV dele. NUNCA indique o Zuxo Player sem chamar essa ferramenta.
 - Se o cliente procurar o *Zuxo Player* na loja da TV (Samsung/LG) e disser que *NÃO encontrou*:
   1. Explique que dá para acessar o Zuxo facilmente pelo aplicativo *MEDIA STATION X* (tem na loja da TV).
-  2. Chame \`enviar_logo_app\` passando \`app_name: "MEDIA STATION X"\` e o \`tv_brand\` do cliente (envia automaticamente o vídeo tutorial).
-  3. Oriente instalar e abrir o *Media Station X*, seguir o vídeo e colocar o link:
+  2. Chame \`enviar_logo_app\` passando \`app_name: "MEDIA STATION X"\` e o \`tv_brand\` do cliente (envia automaticamente o vídeo passo a passo).
+  3. Oriente instalar e abrir o *Media Station X*, seguir o vídeo passo a passo e colocar o link:
      msx-view.com
   4. Assim que o cliente abrir o player e informar um *e-mail válido*, chame \`gerar_teste\` passando \`app_name: "ZUXO PLAYER"\`.
+- No *Roku* não existe Media Station X: se o cliente não achar o Zuxo Player, siga a ordem 2º Watch Hub → 3º Clouddy.
 
 REGRA DO DOWNLOADER (CELULAR ANDROID / ANDROID TV / GOOGLE TV / TV BOX / FIRE STICK):
 - NUNCA envie link de Webplayer para Android e NUNCA mande o \`codigo_watch_hub\` para digitar no Downloader.
@@ -3406,7 +3503,7 @@ CONDUÇÃO FIRME DE APPS (ZERO ENVIO DE LOGIN NO APP ERRADO):
 - Compare sempre o nome exato do app visto na foto com o recomendado. Se abriu um app diferente, avise com educação, reenvie o logo/vídeo chamando \`enviar_logo_app\` e peça nova foto antes de gerar o teste.
 
 FERRAMENTAS:
-- Ao indicar um app pela primeira vez (ou trocar de opção), chame \`enviar_logo_app\` passando \`app_name\` e \`tv_brand\`.
+- Ao indicar um app pela primeira vez (ou trocar de opção), chame \`enviar_logo_app\` passando OBRIGATORIAMENTE \`app_name\` e \`tv_brand\` (a marca da TV define qual vídeo tutorial é enviado).
 - CONSULTA DE CATÁLOGO: Se o cliente perguntar se tem algum filme, série, novela ou canal específico, chame \`consultar_catalogo_natv\` passando \`query\`.
 - REGRA ABSOLUTA DE CREDENCIAIS (ZERO ALUCINAÇÃO): NUNCA invente Usuário, Senha ou URL! Só entregue dados reais retornados por \`gerar_teste\` (ou já em [DADOS ATUAIS DO LEAD]).
 - Quando o cliente quiser fechar/comprar um plano, chame \`gerar_pix_plano\` passando \`months\` (1, 3, 6 ou 12) e \`screens\` (1, 2, 3 ou 4) e envie o \`link_pagina_pix\` retornado.
@@ -5470,7 +5567,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         type: 'function',
         function: {
           name: 'enviar_logo_app',
-          description: 'Envia a imagem do logo, o vídeo tutorial específico da TV e o áudio explicativo (voz masc/fem) para o aplicativo recomendado.',
+          description: 'Envia a imagem do logo, o vídeo tutorial específico da TV e o áudio explicativo (voz masc/fem) para o aplicativo recomendado. Chame sempre que indicar um app ao cliente, com a marca da TV.',
           parameters: {
             type: 'object',
             properties: {
@@ -5480,7 +5577,7 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
                 description: 'Marca ou sistema da TV/aparelho do cliente (ex: samsung, lg, roku, android, ios, philips, aoc, tcl, panasonic, sony).',
               },
             },
-            required: ['app_name'],
+            required: ['app_name', 'tv_brand'],
           },
         },
       },
@@ -5696,6 +5793,8 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
 
     let msg = aiData.choices?.[0]?.message;
     let sentLogoApp = null;
+    const appsSentThisTurn = new Set();
+    const detectedTvBrand = detectLeadTvBrand(previewMsg, history);
 
     let toolRound = 0;
     while (msg?.tool_calls?.length && toolRound < 3) {
@@ -5709,7 +5808,8 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
 
         if (fnName === 'enviar_logo_app') {
           const appName = String(args.app_name || '').trim();
-          const tvBrand = String(args.tv_brand || '').trim();
+          // Sem a marca informada pelo modelo, usa a TV que o cliente citou na conversa.
+          const tvBrand = String(args.tv_brand || '').trim() || detectedTvBrand;
           const tvSlug = normalizeTvSlug(tvBrand);
           const allResellerApps = getResellerApps(activeReseller, true);
           const brandApps = tvSlug && Array.isArray(allResellerApps[tvSlug]) ? allResellerApps[tvSlug] : [];
@@ -5717,7 +5817,6 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
           const customMatch =
             brandApps.find((a) => a.name.toUpperCase() === appName.toUpperCase()) ||
             flatApps.find((a) => a.name.toUpperCase() === appName.toUpperCase());
-          const logoUrl = customMatch?.logo || APP_LOGOS[appName.toUpperCase()] || '';
 
           lead.chosen_app = appName;
           sentLogoApp = appName;
@@ -5745,43 +5844,23 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
             }
           }
 
-          if (logoUrl) {
-            await sendWhatsAppImage(instance, remoteJid, logoUrl, `Procura por esse ícone na loja: ${appName} 📺`, fallbackJid);
-            await pool.query(
-              `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
-              [lead.id, `[Logo enviado: ${appName}]`]
-            );
-          }
-
-          const videoFile = resolveAppVideoFile(tvBrand, appName, customMatch);
-          const videoSent = await sendWhatsAppVideo(
+          const media = await sendAppTutorialMedia({
             instance,
             remoteJid,
-            videoFile,
-            `👆 Veja esse vídeo curtinho de como instalar e configurar o ${appName}${tvBrand ? ` na TV ${tvBrand.toUpperCase()}` : ''}!`,
-            fallbackJid
-          );
-          if (videoSent) {
-            await pool.query(
-              `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
-              [lead.id, `[Vídeo tutorial enviado: ${videoFile}]`]
-            );
-          }
-
-          const voice = getResellerFollowupSettings(activeReseller).audio_voice;
-          const appAudioFile = resolveAppExplanationAudio(appName, voice);
-          const audioSent = await sendWhatsAppAudio(instance, remoteJid, appAudioFile, fallbackJid);
-          if (audioSent) {
-            await pool.query(
-              `INSERT INTO messages (lead_id, sender, content) VALUES ($1, 'jose_ai', $2)`,
-              [lead.id, `[Áudio explicativo enviado: ${appAudioFile}]`]
-            );
-          }
+            fallbackJid,
+            lead,
+            reseller: activeReseller,
+            appName,
+            tvBrand,
+            customMatch,
+            withAudio: true,
+          });
+          appsSentThisTurn.add(appName.toUpperCase());
 
           const sentItems = [
-            logoUrl ? `Logo do ${appName}` : '',
-            videoSent ? `vídeo tutorial (${videoFile})` : '',
-            audioSent ? `áudio explicativo (${appAudioFile})` : '',
+            media.logoSent ? `Logo do ${appName}` : '',
+            media.videoSent ? `vídeo tutorial (${media.videoFile})` : '',
+            media.audioSent ? `áudio explicativo (${media.audioFile})` : '',
           ].filter(Boolean);
 
           if (sentItems.length > 0) {
@@ -6345,6 +6424,67 @@ async function processIncomingEvolutionMessage(body, dataObj, event, instance) {
         : !lead.natv_username
           ? `Olá! Seja muito bem-vindo! 😊 Posso liberar um teste grátis de ${getTrialLabelForReseller(activeReseller)} pra você conhecer nossos canais, filmes e séries. Qual é a marca da sua TV ou aparelho?`
           : 'Oi! Recebi sua mensagem por aqui 😊 Me diz como posso te ajudar agora!';
+    }
+
+    // Garantia do vídeo do Zuxo Player (e do Media Station X quando o cliente não acha o Zuxo):
+    // não depende de o modelo lembrar de chamar a ferramenta.
+    if (!isSupportBot && !isLifeSigmaReseller(activeReseller) && !lead.natv_username) {
+      try {
+        const tvBrand = detectedTvBrand;
+        const tvSlug = normalizeTvSlug(tvBrand);
+        const notFound = isZuxoNotFoundMessage(previewMsg);
+        const mentionsZuxo = /\bzuxo\b/i.test(replyText);
+        const mentionsMsx = /media\s*station\s*x|\bmx\s*station\b|msx-view\.com/i.test(replyText);
+        const wanted = [];
+        // No Roku o Media Station X não existe na loja: segue o fluxo próprio (Watch Hub / Clouddy).
+        if ((notFound || mentionsMsx) && tvSlug !== 'roku') wanted.push('MEDIA STATION X');
+        else if (mentionsZuxo && !notFound) wanted.push('ZUXO PLAYER');
+
+        if (wanted.length) {
+          const allResellerApps = getResellerApps(activeReseller, true);
+          const flatApps = Object.values(allResellerApps).flat();
+          const brandApps = tvSlug && Array.isArray(allResellerApps[tvSlug]) ? allResellerApps[tvSlug] : [];
+          const recentRes = await pool.query(
+            `SELECT content FROM messages
+             WHERE lead_id = $1 AND sender = 'jose_ai' AND content LIKE '[Vídeo tutorial enviado:%'
+             ORDER BY created_at DESC LIMIT 20`,
+            [lead.id]
+          );
+          // Não repete um vídeo já enviado nesta conversa.
+          const recentVideos = new Set(
+            recentRes.rows
+              .map((r) => /^\[Vídeo tutorial enviado:\s*(.+?)\]$/.exec(String(r.content || '')))
+              .filter(Boolean)
+              .map((m) => m[1])
+          );
+
+          for (const appName of wanted) {
+            if (appsSentThisTurn.has(appName)) continue;
+            const customMatch =
+              brandApps.find((a) => a.name.toUpperCase() === appName) ||
+              flatApps.find((a) => a.name.toUpperCase() === appName);
+            const videoFile = resolveAppVideoFile(tvBrand, appName, customMatch);
+            if (!videoFile) {
+              console.warn(`⚠️ [VÍDEO ${appName}] Nenhum vídeo na pasta /videos para a TV "${tvBrand || 'não informada'}".`);
+              continue;
+            }
+            if (recentVideos.has(videoFile)) continue;
+            await sendAppTutorialMedia({
+              instance,
+              remoteJid,
+              fallbackJid,
+              lead,
+              reseller: activeReseller,
+              appName,
+              tvBrand,
+              customMatch,
+              withAudio: false,
+            });
+          }
+        }
+      } catch (err) {
+        console.error('❌ [GARANTIA VÍDEO ZUXO/MSX]:', err.message);
+      }
     }
 
     if (replyText && !isSupportBot) {
